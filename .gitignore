@@ -4,3 +4,7 @@
 # Python 字节码缓存：不要提交 .pyc / __pycache__
 __pycache__/
 *.py[cod]
+
+# macOS Finder 元数据文件：不要提交（裸模式匹配任意层级，勿加 ./ 前缀）
+.DS_Store
+._*
