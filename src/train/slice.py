@@ -324,19 +324,29 @@ def slice_file(task: tuple[Path, dict]) -> dict:
     removed_single = 0
     removed_nan = 0
     removed_income = 0
+    removed_no_label = 0
     aligned_windows = 0
 
     def save_window(s: int, aligned: bool = False) -> None:
         """保存起点为 s 的完整窗口。
 
         删除规则：
+            - 窗口末位标签为空（预处理保留的末尾 lookahead 行，标签尚未确定）；
             - 整个窗口都是同一个标签（无分类信息）；
             - 窗口内特征列存在 NaN（如 W21LNV 居中窗口在数据尾部为 NaN）；
             - 启用收益滤波且窗口内无任意一个 B→T 组合满足涨幅条件。
         """
         nonlocal n_windows, removed_single, removed_nan, removed_income
-        nonlocal aligned_windows
+        nonlocal removed_no_label, aligned_windows
         full_win = df.iloc[s:s + seq_len]
+        # 末位标签为空：预处理会保留末尾 lookahead 行（供推理取最新交易日），
+        # 这些行标签尚未确定。训练标签严格取窗口末位（window_last_label），
+        # 末位为空说明该窗口没有可训练标签，直接跳过。
+        if label:
+            last_raw = full_win[label].iloc[-1]
+            if pd.isna(last_raw) or not str(last_raw).strip():
+                removed_no_label += 1
+                return
         # 切片后检查：整个窗口都是同一个标签（无分类信息）则删除，不生成
         if label:
             win_labels = full_win[label].dropna().astype(str).str.strip()
@@ -379,6 +389,7 @@ def slice_file(task: tuple[Path, dict]) -> dict:
             "windows": n_windows, "removed_single": removed_single,
             "removed_nan": removed_nan,
             "removed_income": removed_income,
+            "removed_no_label": removed_no_label,
             "aligned": aligned_windows}
 
 
@@ -476,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
     removed_single = 0
     removed_nan = 0
     removed_income = 0
+    removed_no_label = 0
     total_aligned = 0
     with ProcessPoolExecutor(max_workers=n_workers) as executor:
         for result in executor.map(slice_file, tasks, chunksize=1):
@@ -488,15 +500,18 @@ def main(argv: list[str] | None = None) -> int:
             removed_single += result.get("removed_single", 0)
             removed_nan += result.get("removed_nan", 0)
             removed_income += result.get("removed_income", 0)
+            removed_no_label += result.get("removed_no_label", 0)
             total_aligned += result.get("aligned", 0)
             if processed % 200 == 0:
                 logging.info("已切片 %d 个文件，生成窗口 %d 个...", processed, total_windows)
 
     logging.info("完成：切片文件 %d 个，跳过 %d 个，生成窗口样本 %d 个"
-                 "（含末尾对齐窗口 %d 个；删除单标签窗口 %d 个；"
-                 "含 NaN 特征窗口 %d 个；收益滤波删除 %d 个）",
+                 "（含末尾对齐窗口 %d 个；删除无标签窗口 %d 个；"
+                 "删除单标签窗口 %d 个；含 NaN 特征窗口 %d 个；"
+                 "收益滤波删除 %d 个）",
                  processed, skipped, total_windows, total_aligned,
-                 removed_single, removed_nan, removed_income)
+                 removed_no_label, removed_single, removed_nan,
+                 removed_income)
 
     # 记录切片格式签名，供下次运行校验 dataset 与 config 是否匹配
     write_dataset_signature(dataset_dir, dataset_signature(cfg))

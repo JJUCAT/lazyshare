@@ -270,6 +270,7 @@ def collect_samples(dataset_dir: Path, items: list[str], label: str,
     X, y, paths, spans = [], [], [], []
     n = 0
     bad_date = 0
+    no_label = 0
     for csv_path in all_paths:
         if max_samples is not None and n >= max_samples:
             break
@@ -286,9 +287,16 @@ def collect_samples(dataset_dir: Path, items: list[str], label: str,
         if pd.isna(start) or pd.isna(end):
             bad_date += 1
             continue
-        x = df[items].head(seq_len).to_numpy(dtype=np.float32).T  # (vars, seq_len)
         # 训练标签严格取窗口最后一天（第 seq_len 行）的峰值标签
-        y.append(window_last_label(df, label, seq_len))
+        y_last = window_last_label(df, label, seq_len)
+        if y_last == EMPTY_LABEL:
+            # 末位标签为空：预处理保留的末尾 lookahead 窗口（标签尚未确定），
+            # 只能用于推理、不能用于训练，直接跳过。
+            # 这里再过滤一次是为了兼容改动前生成的旧 dataset。
+            no_label += 1
+            continue
+        x = df[items].head(seq_len).to_numpy(dtype=np.float32).T  # (vars, seq_len)
+        y.append(y_last)
         X.append(x)
         paths.append(csv_path)
         spans.append((start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")))
@@ -301,6 +309,9 @@ def collect_samples(dataset_dir: Path, items: list[str], label: str,
 
     if bad_date:
         logging.warning("跳过 %d 个窗口样本：日期无法解析（无法参与时间划分）", bad_date)
+    if no_label:
+        logging.info("跳过 %d 个窗口样本：末位标签为空（数据尾部，标签尚未确定）",
+                     no_label)
     if n == 0:
         raise ValueError(f"dataset 目录下未读取到任何样本: {dataset_dir}")
     span_arr = np.array(spans, dtype="datetime64[D]")

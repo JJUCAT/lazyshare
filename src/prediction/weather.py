@@ -140,6 +140,32 @@ def build_weather_lines(cfg: dict, windows: dict) -> list[str]:
     table = load_weather_table(get_weather_path(cfg))
     lines: list[str] = ["大盘交易行情概况:"]
 
+    # 个股最新交易日（基准）：取切片窗口自身的最大 end_date，用于剔除退市/长期停牌股。
+    # 不能用 weather.csv 的日期做基准：preprocessed 的标签带前瞻窗口
+    # （lookahead = max(止盈时限, 止损时限)，默认 15 个交易日），
+    # 个股数据必然比 share/weather.csv 晚 15 个交易日才能出标签，
+    # 若要求两者日期相等，所有个股都会被判成"非最新交易日"而全部跳过，
+    # 于是热门票恒为"无（热门行业内没有个股当前成交量大于均值）"。
+    end_dates = [str(d).strip() for _p, d in windows.values() if str(d).strip()]
+    latest_trade_date = max(end_dates) if end_dates else None
+
+    # 口径对齐：把大盘 / 行业成交量截断到个股最新交易日，
+    # 使"大盘 / 行业 / 个股"的当前成交量来自同一交易日，可直接横向比较
+    if table is not None and latest_trade_date and DATE_COL in table.columns:
+        weather_date = str(table[DATE_COL].iloc[-1]).strip()
+        aligned = table[table[DATE_COL] <= latest_trade_date]
+        if not aligned.empty:
+            table = aligned.reset_index(drop=True)
+        if weather_date > latest_trade_date:
+            logging.warning(
+                "weather.csv 最新日期 %s 晚于个股数据最新日 %s："
+                "大盘/行业已对齐到 %s 统计（个股标签前瞻窗口导致个股数据滞后）",
+                weather_date, latest_trade_date, latest_trade_date)
+            lines.append(
+                f"  口径: 大盘/行业/个股均按 {latest_trade_date} 统计"
+                f"（weather.csv 最新为 {weather_date}，"
+                f"个股受标签前瞻窗口限制而滞后）")
+
     # 1) 大盘：最近 days 天成交量均值 vs 当前成交量
     global_cfg = weather_cfg.get("global") or {}
     global_days = int(global_cfg.get("days", 15) or 15)
@@ -185,19 +211,14 @@ def build_weather_lines(cfg: dict, windows: dict) -> list[str]:
                  or weather_cfg.get("hot_industrys_shares") or {})
     share_days = int(share_cfg.get("days", 5) or 5)
     share_tops = int(share_cfg.get("tops", 3) or 3)
+
     lines.append(
         f"  热门行业热门票（最近 {share_days} 天成交量均值，当前大于均值，"
-        f"每个热门行业取前 {share_tops}）:")
-
-    # 最新交易日：只统计在最新交易日仍有数据的个股，剔除退市/长期停牌股
-    latest_trade_date: str | None = None
-    if table is not None and DATE_COL in table.columns and not table.empty:
-        latest_trade_date = str(table[DATE_COL].iloc[-1]).strip()
-    else:
-        end_dates = [str(d).strip() for _p, d in windows.values() if str(d).strip()]
-        latest_trade_date = max(end_dates) if end_dates else None
+        f"每个热门行业取前 {share_tops}；"
+        f"个股数据截至 {latest_trade_date or '-'}）:")
 
     by_industry: dict[str, list[tuple[str, str, float, float]]] = {}
+    checked_windows = 0  # 真正参与热门票统计的个股窗口数（用于无结果时的诊断）
     if hot_industries and windows:
         hot_set = set(hot_industries)
         for csv_path, end_date in windows.values():
@@ -216,6 +237,7 @@ def build_weather_lines(cfg: dict, windows: dict) -> list[str]:
             if not stat:
                 continue
             cur, mean, _n = stat
+            checked_windows += 1  # 该窗口已进入统计口径（无论是否放量）
             if cur <= mean:
                 continue
             code = (str(df[CODE_COL].iloc[-1]).strip() if CODE_COL in df.columns
@@ -235,5 +257,11 @@ def build_weather_lines(cfg: dict, windows: dict) -> list[str]:
             lines.append(f"      {i}. {code} {name}  当前 {_fmt(cur)} 万股"
                          f"  {share_days}天均值 {_fmt(mean)} 万股")
     if not has_share_row:
-        lines.append("    无（热门行业内没有个股当前成交量大于均值）")
+        # 附上诊断信息：热门行业个数 / 参与统计的个股窗口数 / 个股最新交易日，
+        # 便于区分"确实没有放量个股"与"个股数据没更新导致被全部跳过"
+        lines.append(
+            f"    无（热门行业 {len(hot_industries)} 个，"
+            f"参与统计的个股窗口 {checked_windows} 个，"
+            f"个股最新交易日 {latest_trade_date or '-'}；"
+            f"热门行业内没有个股当前成交量大于均值）")
     return lines

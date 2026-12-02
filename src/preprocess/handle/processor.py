@@ -15,10 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from ..label.triple_barrier import (
-    compute_triple_barrier_labels,
-    label_lookahead,
-)
+from ..label.triple_barrier import compute_triple_barrier_labels
 from .config import DEFAULT_CONFIG, PROJECT_ROOT, load_config
 from .indicators import (
     COL_CLOSE,
@@ -174,8 +171,12 @@ def process_file(task: tuple[Path, Path]) -> dict:
             "峰值标签": labels,
         }
     )
-    # 丢弃末尾 lookahead 行：其前瞻窗口不完整，标签为空（无法判定三元屏障）
-    out = out[out["峰值标签"].astype(str).str.strip() != ""].reset_index(drop=True)
+    # 末尾 lookahead 行（标签前瞻窗口不完整、标签为空）不再丢弃：
+    #   - 推理（predict）只需要特征，保留后"最新交易日"即可参与预测；
+    #   - 训练侧会过滤"末位标签为空"的窗口样本（见 src/train/slice.py、
+    #     src/train/data.py），因此这些无标签行不会进入训练。
+    # 标签为空的行写 CSV 后读回为 NaN，由训练侧识别。
+    out = out.reset_index(drop=True)
     # 跳过上市前 IPO_SKIP_DAYS 个交易日（该区间涨跌幅无限制，LU 无意义）
     out = out.iloc[IPO_SKIP_DAYS:].reset_index(drop=True)
     if out.empty:
@@ -196,10 +197,11 @@ def needs_update(raw_file: Path, out_dir: Path, lookahead: int = 0) -> bool:
     - 输出文件缺少原始数据中的任意应输出日期 → 需要
     - 输出文件已包含原始数据全部应输出日期 → 无需
 
-    比对时排除两类预处理本就会丢弃的行：
-        - 开头 IPO_SKIP_DAYS 个交易日（涨跌幅无限制）；
-        - 末尾 lookahead 个交易日（三元屏蔽标签前瞻窗口不完整）。
-    否则每个文件都会因开头几天缺失而被永远判定"需要更新"。
+    比对时只排除预处理本就会丢弃的行：开头 IPO_SKIP_DAYS 个交易日
+    （该区间涨跌幅不受限制）。末尾 lookahead 行现在会保留在输出里
+    （标签为空，供推理使用最新交易日），因此默认 lookahead=0、一并比对，
+    这样"缺末尾若干天"的旧输出也会被判定需要更新并自动补齐。
+    参数 lookahead 保留以兼容旧调用（>0 时排除末尾 N 天）。
     """
     raw_dates: list[str] = []
     code = name = ""
@@ -262,7 +264,8 @@ def needs_update(raw_file: Path, out_dir: Path, lookahead: int = 0) -> bool:
                     out_dates.add(row[di])
     except OSError:
         return True
-    # 开头 IPO_SKIP_DAYS 天与末尾 lookahead 天预处理本就会丢弃，不参与比对
+    # 开头 IPO_SKIP_DAYS 天预处理本就会丢弃，不参与比对；
+    # 末尾 lookahead 天现已保留在输出中（标签为空），默认参与比对
     end = len(raw_dates) - lookahead if lookahead > 0 else len(raw_dates)
     expected = raw_dates[IPO_SKIP_DAYS:end]
     return not set(expected).issubset(out_dates)
@@ -340,9 +343,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.update:
         before = len(raw_files)
-        lookahead = label_lookahead(label_cfg)
-        raw_files = [f for f in raw_files
-                     if needs_update(f, out_dir, lookahead)]
+        # 输出已保留末尾无标签行，比对时不再排除末尾 lookahead 天：
+        # 否则"缺末尾若干天"的旧输出会被误判为已是最新而无法补齐
+        raw_files = [f for f in raw_files if needs_update(f, out_dir, 0)]
         logging.info("update 模式：共 %d 个原始文件，%d 个需要更新",
                      before, len(raw_files))
 
