@@ -11,7 +11,12 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from ..business.data_store import CLOSE_COLUMN, PEAK_LABEL_COLUMN
+from ..business.data_store import (
+    CLOSE_COLUMN,
+    ENCLOSE_LABEL_COLUMN,
+    JUMP_LABEL_COLUMN,
+    PEAK_LABEL_COLUMN,
+)
 from .chart_utils import calc_ticks, format_tick, series_range, short_date
 
 # 布局常量
@@ -39,6 +44,52 @@ PEAK_LABEL_SIZE = 14.0
 
 # 需绘制的峰值标签：仅绘制 T（Top）/ B（Bottom），忽视 N（None）标签
 PEAK_LABELS_DRAWN = ("T", "B")
+
+# 跳开标签：仅绘制 I（跳涨）/ D（跳跌）；始终绘制在峰值标签上方，避免同日重叠
+JUMP_LABELS_DRAWN = ("I", "D")
+JUMP_LABEL_COLORS = {"I": QColor("#f58231"), "D": QColor("#4363d8")}
+# 包围标签：仅绘制 R（阳包阴）/ G（阴包阳）；绘制在跳开标签上方
+ENCLOSE_LABELS_DRAWN = ("R", "G")
+ENCLOSE_LABEL_COLORS = {"R": QColor("#911eb4"), "G": QColor("#008080")}
+# 峰值标签颜色：T 红 / B 绿
+PEAK_LABEL_COLORS = {"T": QColor("#e6194b"), "B": QColor("#3cb44b")}
+# 标签之间的垂直间隙
+LABEL_STACK_GAP = 2.0
+
+
+def label_stack_tops(bottom: float, top_limit: float, size: float,
+                     has_peak: bool, has_jump: bool, has_enclose: bool = False,
+                     gap: float = LABEL_STACK_GAP
+                     ) -> tuple[float | None, float | None, float | None]:
+    """计算同一交易日“峰值 / 跳开 / 包围”标签的顶边 y 坐标。
+
+    层级（自下而上）：收盘价 → 峰值标签 → 跳开标签 → 包围标签。
+    - bottom：标签列底边（收盘价上方 3px 处）
+    - top_limit：绘图区上边界；所需高度超出时，所有标签整体下移
+    返回 (peak_top, jump_top, enclose_top)；对应标签不存在时返回 None。
+    保证同时存在时不重叠：上层顶边 + size + gap <= 下层顶边。
+    """
+    levels = int(bool(has_peak)) + int(bool(has_jump)) + int(bool(has_enclose))
+    if levels == 0:
+        return None, None, None
+    need = size * levels + gap * (levels - 1)
+    if bottom - need < top_limit:
+        # 空间不足：整体下移，保证全部可见且顺序不变
+        bottom = top_limit + need
+
+    cur = bottom - size
+    peak_top: float | None = None
+    jump_top: float | None = None
+    enclose_top: float | None = None
+    if has_peak:
+        peak_top = max(cur, top_limit)
+        cur = peak_top - size - gap
+    if has_jump:
+        jump_top = max(cur, top_limit)
+        cur = jump_top - size - gap
+    if has_enclose:
+        enclose_top = max(cur, top_limit)
+    return peak_top, jump_top, enclose_top
 
 
 class SubWinWidget(QWidget):
@@ -275,45 +326,79 @@ class SubWinWidget(QWidget):
 
     def _draw_peak_labels(self, painter: QPainter, plot: QRectF,
                           offset: int, show: int) -> None:
-        """在“收盘价”曲线数据点上方绘制峰值标签（T 红 / B 绿，忽视 N）。
+        """在“收盘价”上方绘制已勾选的峰值 / 跳开 / 包围标签。
 
-        仅当 sub_win 含有“收盘价”曲线且数据含“峰值标签”列时绘制；
-        N（None）标签不绘制。
+        层级（自下而上）：
+            收盘价 → 峰值标签（T 红 / B 绿） → 跳开标签（I 橙 / D 蓝）
+            → 包围标签（R 紫 / G 青）
+        只有 sub_win.labels 中启用的标签才绘制（在“添加数据”中勾选）；
+        同一交易日多种标签并存时按上述层级叠加，互不重叠。
         """
         close_series = next(
             (s for s in self.subwin.series if s.column == CLOSE_COLUMN), None)
         if close_series is None:
             return
-        labels = self._model.data_store.get_peak_labels()
-        if labels is None or len(labels) == 0:
+        store = self._model.data_store
+        # 标签为可选开关：只有在该 sub_win 中勾选的标签才绘制
+        enabled = getattr(self.subwin, "labels", ())
+        peaks = store.get_peak_labels()
+        jumps = store.get_jump_labels()
+        encloses = store.get_enclose_labels()
+        has_peak = (PEAK_LABEL_COLUMN in enabled
+                    and peaks is not None and len(peaks) > 0)
+        has_jump = (JUMP_LABEL_COLUMN in enabled
+                    and jumps is not None and len(jumps) > 0)
+        has_enclose = (ENCLOSE_LABEL_COLUMN in enabled
+                       and encloses is not None and len(encloses) > 0)
+        if not has_peak and not has_jump and not has_enclose:
             return
         vmin, vmax = series_range([close_series], offset, show)
         if vmin is None:
             return
         # 固定大小、不受缩放影响；始终绘制（时间柱过窄时也显示）
         size = PEAK_LABEL_SIZE
+        gap = LABEL_STACK_GAP
         col_w = self._col_width(plot)
+        values = close_series.values
         for i in range(show):
             idx = offset + i
-            if idx < 0 or idx >= len(labels):
+            if idx < 0 or idx >= len(values):
                 continue
-            lab = str(labels[idx]).strip()
-            if lab not in PEAK_LABELS_DRAWN:
-                # 忽视 N（None）等其他标签，不绘制
-                continue
-            v = close_series.values[idx]
+            v = values[idx]
             if not np.isfinite(v):
+                continue
+            peak = str(peaks[idx]).strip() if has_peak and idx < len(peaks) else ""
+            jump = str(jumps[idx]).strip() if has_jump and idx < len(jumps) else ""
+            enclose = (str(encloses[idx]).strip()
+                       if has_enclose and idx < len(encloses) else "")
+            if peak not in PEAK_LABELS_DRAWN:
+                peak = ""
+            if jump not in JUMP_LABELS_DRAWN:
+                jump = ""
+            if enclose not in ENCLOSE_LABELS_DRAWN:
+                enclose = ""
+            if not peak and not jump and not enclose:
                 continue
             x = plot.left() + (i + 0.5) * col_w
             y = plot.bottom() - (float(v) - vmin) / (vmax - vmin) * plot.height()
-            self._draw_peak_marker(painter, x, y, size, lab, plot)
+            bottom = y - 3.0  # 标签列底边，紧贴收盘价上方
+            peak_top, jump_top, enclose_top = label_stack_tops(
+                bottom, plot.top(), size, bool(peak), bool(jump), bool(enclose), gap)
 
-    def _draw_peak_marker(self, painter: QPainter, x: float, y: float,
-                          size: float, lab: str, plot: QRectF) -> None:
-        """绘制单个峰值标签：彩色正方形 + 中间白色镂空字母。"""
-        top = max(plot.top(), y - size - 3.0)
+            if peak:
+                self._draw_label_marker(painter, x, peak_top, size, peak,
+                                        PEAK_LABEL_COLORS[peak])
+            if jump:
+                self._draw_label_marker(painter, x, jump_top, size, jump,
+                                        JUMP_LABEL_COLORS[jump])
+            if enclose:
+                self._draw_label_marker(painter, x, enclose_top, size, enclose,
+                                        ENCLOSE_LABEL_COLORS[enclose])
+
+    def _draw_label_marker(self, painter: QPainter, x: float, top: float,
+                           size: float, lab: str, color: QColor) -> None:
+        """绘制单个标签：彩色正方形 + 中间白色镂空字母。"""
         rect = QRectF(x - size / 2.0, top, size, size)
-        color = QColor("#e6194b") if lab == "T" else QColor("#3cb44b")
         painter.save()
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)

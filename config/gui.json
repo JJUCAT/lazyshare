@@ -23,17 +23,21 @@
           {
             "column": "M60C",
             "side": "left"
+          },
+          {
+            "column": "峰值标签",
+            "side": "left"
           }
         ]
       },
       {
         "series": [
           {
-            "column": "LNV",
+            "column": "SIV",
             "side": "left"
           },
           {
-            "column": "W21LNV",
+            "column": "IMV",
             "side": "right"
           }
         ]

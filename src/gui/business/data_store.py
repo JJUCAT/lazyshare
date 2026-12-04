@@ -12,7 +12,20 @@ IDENTITY_COLUMNS = ("日期", "股票代码", "股票名称", "行业")
 
 # 峰值标签列（T/B/N 字符串，不作为普通数值曲线，用于收盘价上方标注）
 PEAK_LABEL_COLUMN = "峰值标签"
+# 跳开标签列（I/D 字符串，同样不作为数值曲线；绘制在峰值标签上方，避免同日重叠）
+JUMP_LABEL_COLUMN = "跳开标签"
+# 包围标签列（R/G 字符串，同样不作为数值曲线；绘制在跳开标签上方）
+ENCLOSE_LABEL_COLUMN = "包围标签"
 CLOSE_COLUMN = "收盘价"
+
+# 标签列集合：不是数值曲线，而是收盘价上方的标注开关
+# （在“添加数据/删除数据”中作为可勾选项出现，勾选即显示、未勾选不画）
+LABEL_COLUMNS = (PEAK_LABEL_COLUMN, JUMP_LABEL_COLUMN, ENCLOSE_LABEL_COLUMN)
+
+
+def is_label_column(column: str) -> bool:
+    """是否为标签列（峰值 / 跳开 / 包围）。"""
+    return column in LABEL_COLUMNS
 
 
 class DataStore:
@@ -28,6 +41,8 @@ class DataStore:
         self._values: dict[str, np.ndarray] = {}
         self._dates: np.ndarray | None = None
         self._peak_labels: np.ndarray | None = None
+        self._jump_labels: np.ndarray | None = None
+        self._enclose_labels: np.ndarray | None = None
         self._listeners: list[callable] = []
 
     # ------------------------------------------------------------------
@@ -65,6 +80,8 @@ class DataStore:
         self._values = {}
         self._dates = None
         self._peak_labels = None
+        self._jump_labels = None
+        self._enclose_labels = None
         self._notify()
 
     # ------------------------------------------------------------------
@@ -91,6 +108,25 @@ class DataStore:
                 cols.append(c)
         return cols
 
+    def get_selectable_columns(self) -> list[str]:
+        """“添加数据”可选列：有效数值列 + 当前数据中实际存在的标签列（标注开关）。
+
+        全为空的列（如字符串型的“是否ST”，转数值后全为 NaN）不列出，
+        避免用户选中一条画不出来的空曲线。
+        """
+        cols = []
+        for c in self.get_columns():
+            if c in IDENTITY_COLUMNS:
+                continue
+            if is_label_column(c):
+                if len(self.get_label_values(c)) > 0:
+                    cols.append(c)
+                continue
+            arr = self._values.get(c)
+            if arr is not None and len(arr) > 0 and np.isfinite(arr).any():
+                cols.append(c)
+        return cols
+
     def get_dates(self) -> np.ndarray:
         return self._dates if self._dates is not None else np.array([], dtype=object)
 
@@ -105,6 +141,32 @@ class DataStore:
         """
         return (self._peak_labels if self._peak_labels is not None
                 else np.array([], dtype=object))
+
+    def get_jump_labels(self) -> np.ndarray:
+        """返回跳开标签数组（'' / 'I' / 'D'），无此列时返回空数组。
+
+        调用方（sub_win 绘制）仅绘制 I（跳涨）/ D（跳跌），并置于峰值标签上方。
+        """
+        return (self._jump_labels if self._jump_labels is not None
+                else np.array([], dtype=object))
+
+    def get_enclose_labels(self) -> np.ndarray:
+        """返回包围标签数组（'' / 'R' / 'G'），无此列时返回空数组。
+
+        调用方（sub_win 绘制）仅绘制 R（阳包阴）/ G（阴包阳），并置于跳开标签上方。
+        """
+        return (self._enclose_labels if self._enclose_labels is not None
+                else np.array([], dtype=object))
+
+    def get_label_values(self, column: str) -> np.ndarray:
+        """按列名返回标签数组（非标签列或无数据时返回空数组）。"""
+        if column == PEAK_LABEL_COLUMN:
+            return self.get_peak_labels()
+        if column == JUMP_LABEL_COLUMN:
+            return self.get_jump_labels()
+        if column == ENCLOSE_LABEL_COLUMN:
+            return self.get_enclose_labels()
+        return np.array([], dtype=object)
 
     def get_title_info(self) -> dict:
         """从 CSV 列项读取标题信息（股票名称、代码、行业、日期范围）。"""
@@ -129,9 +191,23 @@ class DataStore:
     def _cache_columns(self) -> None:
         self._values = {}
         self._peak_labels = np.array([], dtype=object)
+        self._jump_labels = np.array([], dtype=object)
+        self._enclose_labels = np.array([], dtype=object)
         for col in self._df.columns:
             if col == PEAK_LABEL_COLUMN:
                 self._peak_labels = np.array(
+                    [str(x) if pd.notna(x) else "" for x in self._df[col]],
+                    dtype=object,
+                )
+                continue
+            if col == JUMP_LABEL_COLUMN:
+                self._jump_labels = np.array(
+                    [str(x) if pd.notna(x) else "" for x in self._df[col]],
+                    dtype=object,
+                )
+                continue
+            if col == ENCLOSE_LABEL_COLUMN:
+                self._enclose_labels = np.array(
                     [str(x) if pd.notna(x) else "" for x in self._df[col]],
                     dtype=object,
                 )

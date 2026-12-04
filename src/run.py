@@ -7,9 +7,13 @@
     2. update    : 使用 update.json 更新个股历史数据
     3. preprocess: 使用 preprocess.json 更新预处理数据
     4. retrain   : 仅 3/6/9/12 月的首个工作日：更新 dataset 并训练新模型
-    5. prediction: 使用 prediction.sh 估计最新股票标签
+    5. predict   : 使用 prediction.sh 估计最新股票标签
     6. mail      : 把置信度 > 阈值的股票及标签发邮件到目标邮箱（config/mail.json）
     7. cleanup   : 清理 test_output 旧预测目录（仅保留最近 KEEP_TEST_OUTPUT_DAYS 天）
+
+跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行：
+    python3 scripts/screen_gap_up.py --top 10            # 仅生成报告，不发邮件
+    python3 scripts/screen_gap_up.py --top 10 --mail     # 生成报告并发送邮件
 
 本脚本只做编排：通过 subprocess 调用现有入口，不重复实现内部逻辑。
     - pull / update / preprocess / mail 使用系统 python3（可用 --python 指定）

@@ -26,12 +26,16 @@ from .indicators import (
     COL_LOW,
     COL_NAME,
     COL_OPEN,
+    COL_ST,
     COL_VOLUME,
     FLOAT_COLUMNS,
     FLOAT_DECIMALS,
     IPO_SKIP_DAYS,
     OUTPUT_COLUMNS,
+    compute_enclose_labels,
+    compute_enclose_strength,
     compute_indicators,
+    compute_jump_labels,
     is_skipped_stock,
     sanitize_filename,
 )
@@ -123,10 +127,10 @@ def process_file(task: tuple[Path, Path]) -> dict:
     name = str(name_raw).strip() if not pd.isna(name_raw) else ""
     industry = str(industry_raw).strip() if not pd.isna(industry_raw) else ""
 
-    # ST / *ST / 退市股票跳过，不生成预处理数据文件
-    if is_skipped_stock(df):
-        return {"status": "st_skip", "code": code, "name": name,
-                "message": "ST/*ST/退市 股票"}
+    # ST / *ST / 退市股票同样生成预处理数据：能计算的指标（LU/OLU/ATR/IMV…）
+    # 全部计算，仅在输出末尾标记"是否ST"，由训练/预测侧按需排除。
+    # 这样预处理目录里始终保留最新交易日，不被整只跳过。
+    is_st_stock = is_skipped_stock(df)
 
     ind = compute_indicators(df, code)
 
@@ -144,6 +148,14 @@ def process_file(task: tuple[Path, Path]) -> dict:
         price.to_numpy(dtype=float),
         label_cfg,
     )
+
+    # 跳开标签：T 日最低 > T-1 日最高 → I（跳涨）；T 日最高 < T-1 日最低 → D（跳跌）
+    jumps = compute_jump_labels(ind["high"], ind["low"])
+
+    # 包围标签：阳包阴 → R；阴包阳 → G
+    encloses = compute_enclose_labels(ind["open"], ind["close"])
+    # 包围强度：R/G 日 当日实体 / 前一日实体；非包围日为空
+    si = compute_enclose_strength(ind["open"], ind["close"], encloses)
 
     out = pd.DataFrame(
         {
@@ -164,11 +176,19 @@ def process_file(task: tuple[Path, Path]) -> dict:
             "M21V": ind["m21v"],
             "ATR": ind["atr"],
             "TR": ind["tr"],
+            "SI": si,
             "LNV": ind["lnv"],
             "W21LNV": ind["w21lnv"],
             "IMV": imv,
             "SIV": siv,
             "峰值标签": labels,
+            "跳开标签": jumps,
+            "包围标签": encloses,
+            "是否ST": (
+                df[COL_ST].fillna("").astype(str).str.strip()
+                if COL_ST in df.columns
+                else pd.Series("否", index=df.index)
+            ),
         }
     )
     # 末尾 lookahead 行（标签前瞻窗口不完整、标签为空）不再丢弃：
@@ -186,7 +206,8 @@ def process_file(task: tuple[Path, Path]) -> dict:
     # 浮点数最多保留 FLOAT_DECIMALS 位小数
     result[FLOAT_COLUMNS] = result[FLOAT_COLUMNS].round(FLOAT_DECIMALS)
     result.to_csv(tmp_path, index=False, encoding="utf-8-sig")
-    return {"status": "ok", "code": code, "name": name, "message": None}
+    message = "ST/*ST/退市 股票（已生成数据，训练侧排除）" if is_st_stock else None
+    return {"status": "ok", "code": code, "name": name, "message": message}
 
 
 def needs_update(raw_file: Path, out_dir: Path, lookahead: int = 0) -> bool:
@@ -235,9 +256,8 @@ def needs_update(raw_file: Path, out_dir: Path, lookahead: int = 0) -> bool:
         return False
     if not code or not raw_dates:
         return False
-    # ST / *ST / 退市股票不生成预处理文件，无需更新
-    if "ST" in last_name.upper() or "退" in last_name or last_st_flag:
-        return False
+    # 注意：ST / *ST / 退市股票同样生成预处理文件（输出中带"是否ST"标记），
+    # 因此这里不再因 ST 判定直接返回 False，否则这些股票的最新数据永远不会补齐。
 
     # 按代码匹配输出文件（名称可能变化）
     matches = list(out_dir.glob(f"{code}-*.csv"))

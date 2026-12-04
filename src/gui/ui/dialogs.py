@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from ..business.data_store import is_label_column
+
 # 让勾选框在暗色主题下更醒目
 _DIALOG_STYLE = """
 QListWidget#columnList {
@@ -83,13 +85,17 @@ class AddDataDialog(QDialog):
         root.setSpacing(10)
         self.setStyleSheet(_DIALOG_STYLE)
 
-        hint = QLabel("选择要加载到图表的列项（点击左侧方框勾选，可多选）：")
+        hint = QLabel("选择要加载到图表的列项（点击左侧方框勾选，可多选）；"
+                      "标签列（峰值/跳开/包围）为标注开关，勾选后显示在收盘价上方：")
+        hint.setWordWrap(True)
         root.addWidget(hint)
 
         self._column_list = QListWidget()
         self._column_list.setObjectName("columnList")
-        for col in data_store.get_plot_columns():
-            item = QListWidgetItem(col)
+        for col in data_store.get_selectable_columns():
+            text = f"{col}（标注）" if is_label_column(col) else col
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, col)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
             self._column_list.addItem(item)
@@ -161,12 +167,16 @@ class AddDataDialog(QDialog):
 
     # ------------------------------------------------------------------
     def selected_columns(self) -> list[str]:
-        # PySide6 的 QListWidget 不可直接迭代，需按索引取 item
-        return [
-            self._column_list.item(i).text()
-            for i in range(self._column_list.count())
-            if self._column_list.item(i).checkState() == Qt.CheckState.Checked
-        ]
+        # PySide6 的 QListWidget 不可直接迭代，需按索引取 item；
+        # 标签列显示文本带“（标注）”后缀，真实列名存在 UserRole 中
+        cols: list[str] = []
+        for i in range(self._column_list.count()):
+            item = self._column_list.item(i)
+            if item.checkState() != Qt.CheckState.Checked:
+                continue
+            data = item.data(Qt.ItemDataRole.UserRole)
+            cols.append(str(data) if data else item.text())
+        return cols
 
     def target_name(self) -> str | None:
         return self._target_combo.currentData()
@@ -231,8 +241,9 @@ class DeleteDataDialog(QDialog):
         self._subwin_combo.blockSignals(True)
         self._subwin_combo.clear()
         for sw in self._model.sub_wins:
-            self._subwin_combo.addItem(f"{sw.name}（{len(sw.series)} 个数据源）",
-                                       sw.name)
+            extra = f"，{len(sw.labels)} 个标注" if sw.labels else ""
+            self._subwin_combo.addItem(
+                f"{sw.name}（{len(sw.series)} 个数据源{extra}）", sw.name)
         self._subwin_combo.blockSignals(False)
         self._reload_series()
 
@@ -246,6 +257,13 @@ class DeleteDataDialog(QDialog):
                 label = f"{s.column}（{'左纵列' if s.side == 'left' else '右纵列'}）"
                 item = QListWidgetItem(label)
                 item.setData(Qt.ItemDataRole.UserRole, (s.column, s.side))
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                self._series_list.addItem(item)
+            # 标签列（标注开关）同样可删除：side 为 None 表示关闭该标注
+            for lbl in sw.labels:
+                item = QListWidgetItem(f"{lbl}（标注）")
+                item.setData(Qt.ItemDataRole.UserRole, (lbl, None))
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked)
                 self._series_list.addItem(item)

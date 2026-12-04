@@ -16,6 +16,13 @@
 #   - launchd 每天 21:00 触发本脚本（带 --scheduled），输出由 launchd 重定向到
 #     test_output/weekday*.log
 #
+# 流程步骤（由 src/run.py 编排，默认全部执行）:
+#   pull → update → preprocess → retrain(季度) → predict → mail → cleanup
+#
+# 说明：跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行:
+#   python3 scripts/screen_gap_up.py --top 10          # 仅生成报告
+#   python3 scripts/screen_gap_up.py --top 10 --mail   # 生成报告并发送邮件
+#
 # 注意: macOS 自带 bash 为 3.2，空数组在 set -u 下展开会报错，
 #       故使用 ${arr[@]+"${arr[@]}"} 的兼容写法。
 

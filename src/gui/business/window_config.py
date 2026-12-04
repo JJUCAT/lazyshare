@@ -33,11 +33,14 @@ def extract_display_config(model) -> dict:
 
     结构：{"show_days": 可见天数,
            "sub_wins": [{"series": [{"column": 列项名, "side": 纵列}, ...]}, ...]}
+    标签开关（峰值 / 跳开 / 包围）同样写入 series，side 固定为 left。
     """
     return {
         "show_days": model.show_days,
         "sub_wins": [
-            {"series": [{"column": s.column, "side": s.side} for s in sw.series]}
+            {"series": [{"column": s.column, "side": s.side} for s in sw.series]
+                       + [{"column": lbl, "side": "left"}
+                          for lbl in getattr(sw, "labels", [])]}
             for sw in model.sub_wins
         ],
     }

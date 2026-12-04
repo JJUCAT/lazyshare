@@ -40,6 +40,14 @@ IPO_SKIP_DAYS = 5
 # 浮点数最多保留的小数位数（见 preprocess_plan.md）
 FLOAT_DECIMALS = 6
 
+# 输出列名（标签类）
+JUMP_COL = "跳开标签"
+JUMP_UP = "I"    # T 日最低价 > T-1 日最高价：跳涨
+JUMP_DOWN = "D"  # T 日最高价 < T-1 日最低价：跳跌
+ENCLOSE_COL = "包围标签"
+ENCLOSE_BULL = "R"  # 阳包阴：T-1 为阴线，T 日完全包裹 T-1 实体
+ENCLOSE_BEAR = "G"  # 阴包阳：T-1 为阳线，T 日完全包裹 T-1 实体
+
 # 原始数据列名
 COL_DATE = "日期"
 COL_CODE = "代码"
@@ -92,11 +100,20 @@ OUTPUT_COLUMNS = [
     "M21V",
     "ATR",
     "TR",
+    # 包围强度：R/G 标签所在交易日的实体长度 / 前一交易日实体长度，非包围日为空
+    "SI",
     "LNV",
     "W21LNV",
     "IMV",
     "SIV",
     "峰值标签",
+    # 跳开标签：T 日与 T-1 日价格区间无交集的跳涨（I）/ 跳跌（D），其余为空
+    JUMP_COL,
+    # 包围标签：阳包阴（R）/ 阴包阳（G），其余为空
+    ENCLOSE_COL,
+    # 当日是否 ST（原始数据的"是否ST"列）：ST 股同样生成预处理数据
+    # （能计算的指标全部计算），由训练/预测侧据此排除。
+    "是否ST",
 ]
 
 # 需要保留 FLOAT_DECIMALS 位小数的浮点列
@@ -113,6 +130,7 @@ FLOAT_COLUMNS = [
     "M21V",
     "ATR",
     "TR",
+    "SI",
     "LNV",
     "W21LNV",
     "IMV",
@@ -170,6 +188,60 @@ def board_max_limit(code: str, df) -> pd.Series:
     limit[is_st] = BOARD_LIMITS[BOARD_MAIN]
     limit[st_old] = ST_MAIN_LIMIT_BEFORE
     return limit
+
+
+def compute_enclose_labels(open_: pd.Series, close: pd.Series) -> pd.Series:
+    """包围标签（见 preprocess_plan.md）。
+
+    阳包阴 → R：T-1 收 < T-1 开（阴线），且 T 开 < T-1 收、T 收 > T-1 开；
+    阴包阳 → G：T-1 收 > T-1 开（阳线），且 T 开 > T-1 收、T 收 < T-1 开；
+    其余（含首个交易日、不满足包裹条件）为空字符串。
+    """
+    prev_open = open_.shift(1)
+    prev_close = close.shift(1)
+    labels = pd.Series("", index=close.index, dtype=object)
+    bull = ((prev_close < prev_open)
+            & (open_ < prev_close)
+            & (close > prev_open))
+    bear = ((prev_close > prev_open)
+            & (open_ > prev_close)
+            & (close < prev_open))
+    labels[bull.fillna(False).to_numpy(dtype=bool)] = ENCLOSE_BULL
+    labels[bear.fillna(False).to_numpy(dtype=bool)] = ENCLOSE_BEAR
+    return labels
+
+
+def compute_enclose_strength(open_: pd.Series, close: pd.Series,
+                             enclose_labels: pd.Series) -> pd.Series:
+    """包围强度 SI（见 preprocess_plan.md）。
+
+    R 标签（阳包阴）：SI = (C_t - O_t) / (O_{t-1} - C_{t-1})
+    G 标签（阴包阳）：SI = (O_t - C_t) / (C_{t-1} - O_{t-1})
+    即“当日实体长度 / 前一交易日实体长度”；非 R/G 日、或前一日实体为 0 时为空。
+    """
+    body_today = (close - open_).abs()
+    body_prev = (open_.shift(1) - close.shift(1)).abs()
+    si = pd.Series(np.nan, index=close.index, dtype=float)
+    mask = enclose_labels.isin([ENCLOSE_BULL, ENCLOSE_BEAR]).to_numpy(dtype=bool)
+    denom = body_prev.where(body_prev > 0)
+    ratio = body_today / denom
+    si[mask] = ratio[mask]
+    return si
+
+
+def compute_jump_labels(high: pd.Series, low: pd.Series) -> pd.Series:
+    """跳开标签（见 preprocess_plan.md）。
+
+    T 日最低价 > T-1 日最高价 → I（跳涨，向上跳空）
+    T 日最高价 < T-1 日最低价 → D（跳跌，向下跳空）
+    其余（含首个交易日、区间有交集）为空字符串，写 CSV 后读回为 NaN。
+    """
+    prev_high = high.shift(1)
+    prev_low = low.shift(1)
+    labels = pd.Series("", index=high.index, dtype=object)
+    labels[(low > prev_high).fillna(False)] = JUMP_UP
+    labels[(high < prev_low).fillna(False)] = JUMP_DOWN
+    return labels
 
 
 def is_skipped_stock(df) -> bool:

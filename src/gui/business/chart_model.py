@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Callable
 
+from .data_store import CLOSE_COLUMN, is_label_column
+
 # 不同列项使用的颜色（同个 sub_win 内不同序列颜色不同）
 PALETTE = [
     "#f1144b", "#3cb44b", "#ffe119", "#4363d8", "#f58231",
@@ -31,11 +33,13 @@ class Series:
 
 
 class SubWin:
-    """单个纵向排列的小窗口，含若干序列。"""
+    """单个纵向排列的小窗口，含若干序列与标签开关。"""
 
     def __init__(self, name: str) -> None:
         self.name = name
         self.series: list[Series] = []
+        # 该窗口启用的标签列（峰值 / 跳开 / 包围）：勾选才绘制
+        self.labels: list[str] = []
 
     def add_series(self, series: Series) -> None:
         # 同一 sub_win 内不重复加载相同列项
@@ -44,6 +48,22 @@ class SubWin:
                 return
         self.series.append(series)
         self._update_name()
+
+    def add_label(self, column: str) -> bool:
+        """启用某标签列（去重）；返回是否有变化。"""
+        if column in self.labels:
+            return False
+        self.labels.append(column)
+        return True
+
+    def remove_label(self, column: str) -> bool:
+        if column not in self.labels:
+            return False
+        self.labels.remove(column)
+        return True
+
+    def has_label(self, column: str) -> bool:
+        return column in self.labels
 
     def _update_name(self) -> None:
         # sub_win 用列项名命名，多个列项用“-”拼接
@@ -112,9 +132,10 @@ class ChartModel:
         self._notify()
 
     def structure_key(self) -> tuple:
-        """sub_win 结构签名，用于 UI 判断是否需要重建窗口。"""
+        """sub_win 结构签名，用于 UI 判断是否需要重建窗口（含标签开关）。"""
         return tuple(
-            (sw.name, tuple((s.column, s.side) for s in sw.series))
+            (sw.name, tuple((s.column, s.side) for s in sw.series),
+             tuple(sw.labels))
             for sw in self.sub_wins
         )
 
@@ -170,6 +191,17 @@ class ChartModel:
         for col in columns:
             if not col:
                 continue
+            # 标签列：作为标注开关加入；标签以收盘价为垂直基准，窗口内无收盘价时自动补上
+            if is_label_column(col):
+                if len(self.data_store.get_label_values(col)) == 0:
+                    continue
+                if not sw.add_label(col):
+                    continue
+                if not any(s.column == CLOSE_COLUMN for s in sw.series):
+                    sw.add_series(Series(CLOSE_COLUMN, side, self._next_color(),
+                                         self.data_store.get_values(CLOSE_COLUMN)))
+                added = True
+                continue
             # 去重：同 sub_win 内已存在相同列项则跳过
             if any(s.column == col and s.side == side for s in sw.series):
                 continue
@@ -197,6 +229,14 @@ class ChartModel:
         sw = subwin if isinstance(subwin, SubWin) else self.get_subwin(subwin)
         if sw is None or sw not in self.sub_wins:
             return False
+        # 标签列：关闭该标注开关
+        if is_label_column(column):
+            if not sw.remove_label(column):
+                return False
+            if not sw.series and not sw.labels:
+                self.sub_wins.remove(sw)
+            self._notify()
+            return True
         before = len(sw.series)
         sw.series = [
             s for s in sw.series
@@ -224,6 +264,16 @@ class ChartModel:
                 side = "right" if s.get("side") == "right" else "left"
                 if not col:
                     continue
+                # 标签列：恢复标注开关（当前数据无该列时跳过）
+                if is_label_column(col):
+                    if len(self.data_store.get_label_values(col)) == 0:
+                        continue
+                    sw.add_label(col)
+                    if not any(x.column == CLOSE_COLUMN for x in sw.series):
+                        sw.add_series(
+                            Series(CLOSE_COLUMN, "left", self._next_color(),
+                                   self.data_store.get_values(CLOSE_COLUMN)))
+                    continue
                 # 跳过当前数据中不存在的列项
                 if self.data_store.get_values(col).size == 0:
                     continue
@@ -232,7 +282,7 @@ class ChartModel:
                 sw.add_series(
                     Series(col, side, self._next_color(),
                            self.data_store.get_values(col)))
-            if sw.series:
+            if sw.series or sw.labels:
                 self.sub_wins.append(sw)
         if self.total_days > 0:
             self.show_days = min(self.show_days, self.total_days)

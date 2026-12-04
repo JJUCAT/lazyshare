@@ -62,6 +62,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 DATE_COL = "日期"
 CLOSE_COL = "收盘价"  # 收益滤波器需要源数据中的收盘价
+ST_COL = "是否ST"      # 预处理输出中的 ST 标记（ST 股仍生成数据，但跳过训练切片）
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "classify_train.json"
 
 # 仅供后处理（postprocess）价格过滤使用的列，不能作为切片特征
@@ -301,6 +302,12 @@ def slice_file(task: tuple[Path, dict]) -> dict:
     # 按日期升序排序
     df = df.assign(_dt=pd.to_datetime(df[DATE_COL], errors="coerce"))
     df = df.sort_values("_dt", na_position="last").reset_index(drop=True)
+
+    # ST / 退市股票：预处理侧已生成数据（能计算的指标全部计算、保留最新交易日），
+    # 但不进入训练切片，保持训练样本集与"整只跳过 ST"时一致。
+    if ST_COL in df.columns and len(df) and str(df[ST_COL].iloc[-1]).strip() == "是":
+        return {"status": "skip", "file": raw_file.name,
+                "message": "ST/退市股票，跳过训练切片"}
 
     # 从 items 特征列完整（全非 NaN）的第一天开始
     valid = df[feat_cols].notna().all(axis=1)
