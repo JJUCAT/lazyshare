@@ -1,0 +1,241 @@
+# -*- coding: utf-8 -*-
+"""模拟盘交易配置：读取 config/paper_trading.json（独立于训练 / 后处理配置）。
+
+字段说明见 paper_trading.md，数值以 config/paper_trading.json 为准：
+
+    buy.AI.label / less_confidence / top   买入标签 / 最低置信度 / 全市场按置信度取前 top
+    buy.prohibitions.max_price            信号日收盘价 >= max_price 的股票不买
+    buy.prohibitions.ST / new             true 表示禁止（解析后改名为 avoid_st / avoid_new）
+    sell.timeout                          单笔持仓最多多少个交易日
+    sell.window                           单笔持仓的滑动窗口大小
+    sell.win_take_profit / win_stop_loss  窗口止盈 / 止损（%，单笔）
+    sell.max_take_profit / max_stop_loss  最大止盈 / 止损（%，单笔买入价基准）
+    sell.AI.label / less_confidence       卖出标签 / 最低置信度
+    sell.AI.mount                         卖出仓位占比（按该笔剩余股数）
+    record.models / dataset               模型目录 / 切片目录（股票池 + 交易日历）
+    record.preprocessed                   预处理目录（逐日连续特征，推理用）
+    record.days                           交易区间长度（交易日）
+    record.share.path / share.item        原始行情目录（开高低价）/ 导出列
+    output                                记录输出根目录
+
+字段名兼容说明：prohibitions.ST / new 的 true 表示"禁止"，语义与命名相反，
+解析后统一改名为 avoid_st / avoid_new，内部不再使用原始键名。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = PROJECT_ROOT / "config" / "paper_trading.json"
+DEFAULT_OUTPUT = PROJECT_ROOT / "test_output" / "paper_trading_record"
+
+# 新股判定：上市未满 N 个交易日视为新股（见 paper_trading.md 数据来源第 5 条）
+NEW_STOCK_DAYS = 60
+
+# 涨跌停利用率容差：涨停价按分四舍五入后 OLU 未必严格等于 1
+LIMIT_TOL = 0.999
+
+# 浮点比较容差（价格 >= max_price 的边界判定）
+PRICE_EPS = 1e-6
+
+# 列名常量（preprocessed / share）
+DATE_COL = "日期"
+CODE_COL = "代码"
+NAME_COL = "名称"
+OPEN_COL = "开盘价"
+HIGH_COL = "最高价"
+LOW_COL = "最低价"
+CLOSE_COL = "收盘价"
+ST_COL = "是否ST"
+OLU_COL = "OLU"
+INDUSTRY_COL = "所属行业"
+
+# preprocessed 中推理所需的基础列（items 由模型清单决定，见 infer.py）
+PREPROCESSED_BASE_COLS = (DATE_COL, CLOSE_COL, ST_COL, OLU_COL)
+
+# 配置文件中的原始键名（prohibitions.ST / new 的 true = 禁止，解析后改名为 avoid_*）
+_ST_KEY = "ST"
+_NEW_KEY = "new"
+
+
+def _num(value, name: str, default=None):
+    """把配置值转 float；无法转换时抛 ValueError。"""
+    if value is None:
+        if default is None:
+            raise ValueError(f"paper_trading 配置缺少 {name}")
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"paper_trading.{name} 必须是数字，当前 {value!r}") from exc
+
+
+def _int(value, name: str, default=None) -> int:
+    """把配置值转 int（拒绝非整数）。"""
+    v = _num(value, name, default)
+    if abs(v - round(v)) > 1e-9:
+        raise ValueError(f"paper_trading.{name} 必须是整数，当前 {value!r}")
+    return int(round(v))
+
+
+def _bool(value, name: str, default=False) -> bool:
+    """解析布尔开关，兼容 true/false 与字符串。"""
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(value)
+
+
+def _path(value, name: str, default: Path | None = None) -> Path:
+    """解析路径（支持 ~ 展开），相对路径按项目根目录解析。"""
+    if value is None:
+        if default is None:
+            raise ValueError(f"paper_trading 配置缺少 {name}")
+        return default
+    p = Path(str(value)).expanduser()
+    if not p.is_absolute():
+        p = PROJECT_ROOT / p
+    return p
+
+
+def load_paper_config(config_path: Path = DEFAULT_CONFIG,
+                      check_paths: bool = True) -> dict:
+    """读取并校验模拟盘配置。
+
+    check_paths=True 时校验 models / dataset / preprocessed / share 目录存在，
+    测试用临时目录时可置 False。
+
+    返回 dict：
+        buy     : {short_selling, label, less_confidence, top,
+                   max_price, avoid_st, avoid_new, new_days}
+        sell    : {timeout, window, win_take_profit, win_stop_loss,
+                   max_take_profit, max_stop_loss, label, less_confidence, mount}
+        record  : {models, dataset, preprocessed, days, share_path, share_item}
+        output  : Path（记录输出根目录）
+    """
+    config_path = Path(config_path)
+    if not config_path.exists():
+        raise FileNotFoundError(f"模拟盘配置文件不存在: {config_path}")
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    buy_raw = cfg.get("buy") or {}
+    sell_raw = cfg.get("sell") or {}
+    record_raw = cfg.get("record") or {}
+    share_raw = record_raw.get("share") or {}
+
+    short_selling = _bool(buy_raw.get("short_selling"), "buy.short_selling", False)
+    if short_selling:
+        raise NotImplementedError(
+            "buy.short_selling=true（做空）尚未实现，目前只支持做多")
+
+    buy_ai = buy_raw.get("AI") or {}
+    buy_label = str(buy_ai.get("label") or "B").strip()
+    buy_conf = _num(buy_ai.get("less_confidence"), "buy.AI.less_confidence", 1.0)
+    if not 0.0 <= buy_conf <= 1.0:
+        raise ValueError(
+            f"paper_trading.buy.AI.less_confidence 必须在 [0, 1]，当前 {buy_conf}")
+    top = _int(buy_ai.get("top"), "buy.AI.top", 1)
+    if top < 1:
+        raise ValueError(f"paper_trading.buy.AI.top 必须 >= 1，当前 {top}")
+
+    prohibitions = buy_raw.get("prohibitions") or {}
+    max_price = _num(prohibitions.get("max_price"),
+                     "buy.prohibitions.max_price", float("inf"))
+    if max_price <= 0:
+        raise ValueError(
+            f"paper_trading.buy.prohibitions.max_price 必须 > 0，当前 {max_price}")
+    avoid_st = _bool(prohibitions.get(_ST_KEY), "buy.prohibitions.ST", True)
+    avoid_new = _bool(prohibitions.get(_NEW_KEY), "buy.prohibitions.new", True)
+
+    timeout = _int(sell_raw.get("timeout"), "sell.timeout", 1)
+    if timeout < 1:
+        raise ValueError(f"paper_trading.sell.timeout 必须 >= 1，当前 {timeout}")
+    window = _int(sell_raw.get("window"), "sell.window", 1)
+    if window < 1:
+        raise ValueError(f"paper_trading.sell.window 必须 >= 1，当前 {window}")
+
+    win_tp = _num(sell_raw.get("win_take_profit"), "sell.win_take_profit", 100.0)
+    if win_tp <= 0:
+        raise ValueError(
+            f"paper_trading.sell.win_take_profit 必须为正数（%），当前 {win_tp}")
+    win_sl = _num(sell_raw.get("win_stop_loss"), "sell.win_stop_loss", -100.0)
+    if win_sl >= 0:
+        raise ValueError(
+            f"paper_trading.sell.win_stop_loss 必须为负数（%），当前 {win_sl}")
+    max_tp = _num(sell_raw.get("max_take_profit"), "sell.max_take_profit", 100.0)
+    if max_tp <= 0:
+        raise ValueError(
+            f"paper_trading.sell.max_take_profit 必须为正数（%），当前 {max_tp}")
+    max_sl = _num(sell_raw.get("max_stop_loss"), "sell.max_stop_loss", -100.0)
+    if max_sl >= 0:
+        raise ValueError(
+            f"paper_trading.sell.max_stop_loss 必须为负数（%），当前 {max_sl}")
+
+    sell_ai = sell_raw.get("AI") or {}
+    sell_label = str(sell_ai.get("label") or "T").strip()
+    sell_conf = _num(sell_ai.get("less_confidence"), "sell.AI.less_confidence", 1.0)
+    if not 0.0 <= sell_conf <= 1.0:
+        raise ValueError(
+            f"paper_trading.sell.AI.less_confidence 必须在 [0, 1]，当前 {sell_conf}")
+    mount = _num(sell_ai.get("mount"), "sell.AI.mount", 1.0)
+    if not 0.0 < mount <= 1.0:
+        raise ValueError(
+            f"paper_trading.sell.AI.mount 必须在 (0, 1]，当前 {mount}")
+
+    days = _int(record_raw.get("days"), "record.days", 90)
+    if days < 1:
+        raise ValueError(f"paper_trading.record.days 必须 >= 1，当前 {days}")
+
+    models = _path(record_raw.get("models"), "record.models", PROJECT_ROOT / "models")
+    dataset = _path(record_raw.get("dataset"), "record.dataset")
+    preprocessed = _path(record_raw.get("preprocessed"), "record.preprocessed")
+    share_path = _path(share_raw.get("path"), "record.share.path")
+    share_item = [str(c) for c in (share_raw.get("item") or [])]
+
+    output = _path(cfg.get("output"), "output", DEFAULT_OUTPUT)
+
+    if check_paths:
+        for name, p in (("record.models", models),
+                        ("record.dataset", dataset),
+                        ("record.preprocessed", preprocessed),
+                        ("record.share.path", share_path)):
+            if not p.exists():
+                raise FileNotFoundError(f"paper_trading.{name} 目录不存在: {p}")
+
+    return {
+        "buy": {
+            "short_selling": False,
+            "label": buy_label,
+            "less_confidence": buy_conf,
+            "top": top,
+            "max_price": max_price,
+            "avoid_st": avoid_st,
+            "avoid_new": avoid_new,
+            "new_days": NEW_STOCK_DAYS,
+        },
+        "sell": {
+            "timeout": timeout,
+            "window": window,
+            "win_take_profit": win_tp,
+            "win_stop_loss": win_sl,
+            "max_take_profit": max_tp,
+            "max_stop_loss": max_sl,
+            "label": sell_label,
+            "less_confidence": sell_conf,
+            "mount": mount,
+        },
+        "record": {
+            "models": models,
+            "dataset": dataset,
+            "preprocessed": preprocessed,
+            "days": days,
+            "share_path": share_path,
+            "share_item": share_item,
+        },
+        "output": output,
+    }

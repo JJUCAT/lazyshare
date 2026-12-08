@@ -36,6 +36,7 @@ from .indicators import (
     compute_enclose_strength,
     compute_indicators,
     compute_jump_labels,
+    compute_one_line_label,
     is_skipped_stock,
     sanitize_filename,
 )
@@ -157,6 +158,10 @@ def process_file(task: tuple[Path, Path]) -> dict:
     # 包围强度：R/G 日 当日实体 / 前一日实体；非包围日为空
     si = compute_enclose_strength(ind["open"], ind["close"], encloses)
 
+    # 一字板：H = L = O = C 时标记 Y
+    one_line = compute_one_line_label(ind["open"], ind["high"], ind["low"],
+                                      ind["close"])
+
     out = pd.DataFrame(
         {
             "日期": df[COL_DATE].astype(str),
@@ -184,6 +189,7 @@ def process_file(task: tuple[Path, Path]) -> dict:
             "峰值标签": labels,
             "跳开标签": jumps,
             "包围标签": encloses,
+            "OL": one_line,
             "是否ST": (
                 df[COL_ST].fillna("").astype(str).str.strip()
                 if COL_ST in df.columns

@@ -26,7 +26,7 @@ from src.preprocess.label.triple_barrier import (
 
 COLUMNS = ["日期", "股票代码", "股票名称", "行业", "收盘价",
            "M21C", "M5C", "M21V", "M5V", "NC", "NV", "SNC", "SNV",
-           "峰值标签", "跳开标签", "包围标签"]
+           "峰值标签", "跳开标签", "包围标签", "OL"]
 
 
 def make_sample_csv(path: Path, n: int = 60) -> pd.DataFrame:
@@ -57,6 +57,11 @@ def make_sample_csv(path: Path, n: int = 60) -> pd.DataFrame:
         encloses[j] = "G"
     encloses[5] = "R"   # 与峰值标签 T、跳开标签 I 同日（三层）
     encloses[2] = "G"   # 与跳开标签 I 同日
+    # 一字板标签：Y；索引 5 处四种标签同日，验证四层堆叠
+    ols = [""] * n
+    for j in range(3, n, 14):
+        ols[j] = "Y"
+    ols[5] = "Y"
     df = pd.DataFrame({
         "日期": dates,
         "股票代码": "600827",
@@ -74,6 +79,7 @@ def make_sample_csv(path: Path, n: int = 60) -> pd.DataFrame:
         "峰值标签": labels,
         "跳开标签": jumps,
         "包围标签": encloses,
+        "OL": ols,
     })
     df = df[COLUMNS]
     df.to_csv(path, index=False, encoding="utf-8-sig")
@@ -107,6 +113,7 @@ class DataStoreTest(unittest.TestCase):
         self.assertNotIn("峰值标签", plot_cols)  # 标签列不作为普通曲线
         self.assertNotIn("跳开标签", plot_cols)  # 跳开标签同样不作为普通曲线
         self.assertNotIn("包围标签", plot_cols)  # 包围标签同样不作为普通曲线
+        self.assertNotIn("OL", plot_cols)        # 一字板标签同样不作为普通曲线
         self.assertIn("收盘价", plot_cols)
 
     def test_values_keep_nan(self) -> None:
@@ -150,6 +157,20 @@ class DataStoreTest(unittest.TestCase):
                  if labels[i] and jumps[i] and peaks[i]]
         self.assertTrue(three)
 
+    def test_ol_labels(self) -> None:
+        store = DataStore()
+        store.load_file(self.path)
+        labels = store.get_ol_labels()
+        self.assertEqual(len(labels), 60)
+        self.assertIn("Y", set(labels))
+        # 一字板可与峰值 / 跳开 / 包围标签同日（四层堆叠）
+        peaks = store.get_peak_labels()
+        jumps = store.get_jump_labels()
+        enc = store.get_enclose_labels()
+        four = [i for i in range(len(labels))
+                if labels[i] and jumps[i] and peaks[i] and enc[i]]
+        self.assertTrue(four)
+
     def test_title_info(self) -> None:
         store = DataStore()
         store.load_file(self.path)
@@ -175,6 +196,7 @@ class DataStoreTest(unittest.TestCase):
         self.assertIn("峰值标签", cols)
         self.assertIn("跳开标签", cols)
         self.assertIn("包围标签", cols)
+        self.assertIn("OL", cols)
         # 标识列仍不可选
         self.assertNotIn("日期", cols)
         # 数值曲线列表仍不含标签列

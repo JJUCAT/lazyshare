@@ -32,13 +32,15 @@ def extract_display_config(model) -> dict:
     """从图表模型提取显示配置（时间轴 show_days + 每个 sub_win 显示的列项），不含数据数值。
 
     结构：{"show_days": 可见天数,
-           "sub_wins": [{"series": [{"column": 列项名, "side": 纵列}, ...]}, ...]}
+           "sub_wins": [{"kind": 绘制方式, "series": [{"column": 列项名, "side": 纵列}, ...]}, ...]}
+    kind 为 "line"（折线）/ "candle"（K 线）/ "bar"（左侧柱状 + 右侧折线）；
     标签开关（峰值 / 跳开 / 包围）同样写入 series，side 固定为 left。
     """
     return {
         "show_days": model.show_days,
         "sub_wins": [
-            {"series": [{"column": s.column, "side": s.side} for s in sw.series]
+            {"kind": getattr(sw, "kind", "line"),
+             "series": [{"column": s.column, "side": s.side} for s in sw.series]
                        + [{"column": lbl, "side": "left"}
                           for lbl in getattr(sw, "labels", [])]}
             for sw in model.sub_wins

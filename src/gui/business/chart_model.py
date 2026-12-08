@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Callable
 
-from .data_store import CLOSE_COLUMN, is_label_column
+from .data_store import (
+    CLOSE_COLUMN,
+    HOLDING_COLUMN,
+    PROFIT_COLUMN,
+    is_label_column,
+)
 
 # 不同列项使用的颜色（同个 sub_win 内不同序列颜色不同）
 PALETTE = [
@@ -35,8 +40,10 @@ class Series:
 class SubWin:
     """单个纵向排列的小窗口，含若干序列与标签开关。"""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, kind: str = "line") -> None:
         self.name = name
+        # 绘制方式："line" 折线（默认）/ "candle" K 线 / "bar" 左侧柱状 + 右侧折线
+        self.kind = kind
         self.series: list[Series] = []
         # 该窗口启用的标签列（峰值 / 跳开 / 包围）：勾选才绘制
         self.labels: list[str] = []
@@ -134,7 +141,8 @@ class ChartModel:
     def structure_key(self) -> tuple:
         """sub_win 结构签名，用于 UI 判断是否需要重建窗口（含标签开关）。"""
         return tuple(
-            (sw.name, tuple((s.column, s.side) for s in sw.series),
+            (sw.name, getattr(sw, "kind", "line"),
+             tuple((s.column, s.side) for s in sw.series),
              tuple(sw.labels))
             for sw in self.sub_wins
         )
@@ -250,15 +258,41 @@ class ChartModel:
         self._notify()
         return True
 
+    def load_paper_layout(self) -> None:
+        """模拟盘记录文件（*-paper-trading.csv）的默认布局。
+
+        窗口 1：K 线（开高低收）+ 交易标记（B / S）
+        窗口 2：左侧持仓股票数目（柱状）、右侧利润（折线）
+        """
+        self.clear()
+        self.sub_wins.append(SubWin(name="K线", kind="candle"))
+
+        second = SubWin(name="", kind="bar")
+        for col, side in ((HOLDING_COLUMN, "left"), (PROFIT_COLUMN, "right")):
+            values = self.data_store.get_values(col)
+            if values.size:
+                second.add_series(Series(col, side, self._next_color(), values))
+        if second.series:
+            self.sub_wins.append(second)
+
+        if self.total_days > 0:
+            self.show_days = min(self.show_days, self.total_days)
+        self._offset = self.max_offset
+        self._notify()
+
     def restore_state(self, state: dict) -> None:
         """按显示配置恢复（不含数据数值），与 extract_display_config 对应。"""
         self.clear()
         self.show_days = max(1, int(state.get("show_days", DEFAULT_SHOW_DAYS)))
         for sw_data in state.get("sub_wins", []):
             series = sw_data.get("series", [])
-            if not series:
+            kind = str(sw_data.get("kind") or "line")
+            # K 线窗口没有 series，只要求当前数据具备开高低收列
+            if not series and kind != "candle":
                 continue
-            sw = SubWin(name="")
+            if kind == "candle" and not self.data_store.has_ohlc:
+                continue
+            sw = SubWin(name="", kind=kind)
             for s in series:
                 col = str(s.get("column", ""))
                 side = "right" if s.get("side") == "right" else "left"
@@ -282,7 +316,9 @@ class ChartModel:
                 sw.add_series(
                     Series(col, side, self._next_color(),
                            self.data_store.get_values(col)))
-            if sw.series or sw.labels:
+            if sw.series or sw.labels or kind == "candle":
+                if kind == "candle":
+                    sw.name = "K线"
                 self.sub_wins.append(sw)
         if self.total_days > 0:
             self.show_days = min(self.show_days, self.total_days)

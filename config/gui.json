@@ -41,6 +41,18 @@
             "side": "right"
           }
         ]
+      },
+      {
+        "series": [
+          {
+            "column": "收盘价",
+            "side": "left"
+          },
+          {
+            "column": "OL",
+            "side": "left"
+          }
+        ]
       }
     ]
   }

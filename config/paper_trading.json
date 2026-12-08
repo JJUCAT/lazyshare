@@ -1,0 +1,48 @@
+{
+  "buy": {
+    "short_selling": false,
+    "AI": {
+      "label": "B",
+      "less_confidence": 0.9,
+      "top": 3
+    },
+    "prohibitions":{
+      "max_price": 100,
+      "ST": true,
+      "new": true
+    }
+  },
+  "sell": {
+    "timeout": 40,
+    "window": 5,
+    "win_take_profit": 10,
+    "win_stop_loss": -8,
+    "max_take_profit": 50,
+    "max_stop_loss": -20,
+    "AI": {
+      "label": "T",
+      "less_confidence": 0.9,
+      "mount": 0.5
+    }
+  },
+  "record": {
+    "models": "~/ws/lazyshare/models",
+    "dataset": "~/data/ashare/dataset",
+    "preprocessed": "~/data/ashare/preprocessed",
+    "days": 200,
+    "share": {
+      "path":"~/data/ashare/share",
+      "item": [
+        "日期",
+        "代码",
+        "名称",
+        "所属行业",
+        "开盘价",
+        "最高价",
+        "最低价",
+        "收盘价",
+        "成交量"
+      ]
+    }
+  }
+}

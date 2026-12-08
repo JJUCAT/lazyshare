@@ -103,9 +103,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "打开失败",
                                  f"无法加载文件：\n{path}\n\n{exc}")
             return
-        # 从 window 配置恢复显示列项（全局配置，对所有 csv 文件有效）；无配置则清空
+        # 模拟盘记录文件（*-paper-trading.csv）：固定布局（K 线 + 持仓/利润窗口）；
+        # 其他文件从 window 配置恢复显示列项（全局配置，对所有 csv 文件有效）；无配置则清空
         cfg = self._window_cfg.load()
-        if cfg.get("sub_wins"):
+        if getattr(self._store, "is_paper_trading", False):
+            self._model.load_paper_layout()
+        elif cfg.get("sub_wins"):
             self._model.restore_state(cfg)
         else:
             self._model.clear()

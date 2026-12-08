@@ -16,11 +16,23 @@ PEAK_LABEL_COLUMN = "峰值标签"
 JUMP_LABEL_COLUMN = "跳开标签"
 # 包围标签列（R/G 字符串，同样不作为数值曲线；绘制在跳开标签上方）
 ENCLOSE_LABEL_COLUMN = "包围标签"
+# 一字板标签列（Y 字符串，H=L=O=C；绘制在最上层）
+OL_LABEL_COLUMN = "OL"
 CLOSE_COLUMN = "收盘价"
+# K 线所需的高低开列（模拟盘记录文件由 share 原始行情拷贝而来）
+OPEN_COLUMN = "开盘价"
+HIGH_COLUMN = "最高价"
+LOW_COLUMN = "最低价"
+# 模拟盘记录文件（*-paper-trading.csv）追加的列
+TRADE_COLUMN = "交易"
+HOLDING_COLUMN = "持仓股票数目"
+PROFIT_COLUMN = "利润"
+PAPER_TRADING_SUFFIX = "-paper-trading"
 
 # 标签列集合：不是数值曲线，而是收盘价上方的标注开关
 # （在“添加数据/删除数据”中作为可勾选项出现，勾选即显示、未勾选不画）
-LABEL_COLUMNS = (PEAK_LABEL_COLUMN, JUMP_LABEL_COLUMN, ENCLOSE_LABEL_COLUMN)
+LABEL_COLUMNS = (PEAK_LABEL_COLUMN, JUMP_LABEL_COLUMN,
+                 ENCLOSE_LABEL_COLUMN, OL_LABEL_COLUMN)
 
 
 def is_label_column(column: str) -> bool:
@@ -43,6 +55,7 @@ class DataStore:
         self._peak_labels: np.ndarray | None = None
         self._jump_labels: np.ndarray | None = None
         self._enclose_labels: np.ndarray | None = None
+        self._ol_labels: np.ndarray | None = None
         self._listeners: list[callable] = []
 
     # ------------------------------------------------------------------
@@ -82,6 +95,7 @@ class DataStore:
         self._peak_labels = None
         self._jump_labels = None
         self._enclose_labels = None
+        self._ol_labels = None
         self._notify()
 
     # ------------------------------------------------------------------
@@ -158,6 +172,42 @@ class DataStore:
         return (self._enclose_labels if self._enclose_labels is not None
                 else np.array([], dtype=object))
 
+    def get_ol_labels(self) -> np.ndarray:
+        """返回一字板标签数组（'' / 'Y'），无此列时返回空数组。"""
+        return (self._ol_labels if self._ol_labels is not None
+                else np.array([], dtype=object))
+
+    # ------------------------------------------------------------------
+    # 模拟盘记录文件
+    # ------------------------------------------------------------------
+    @property
+    def is_paper_trading(self) -> bool:
+        """是否为模拟盘记录文件（*-paper-trading.csv）。"""
+        if not self.file_path:
+            return False
+        return Path(self.file_path).stem.endswith(PAPER_TRADING_SUFFIX)
+
+    @property
+    def has_ohlc(self) -> bool:
+        """是否具备 K 线所需的开盘 / 最高 / 最低 / 收盘列。"""
+        cols = self.get_columns()
+        return all(c in cols for c in (OPEN_COLUMN, HIGH_COLUMN,
+                                       LOW_COLUMN, CLOSE_COLUMN))
+
+    def get_ohlc(self) -> tuple | None:
+        """返回 (open, high, low, close) 数值数组；缺列时返回 None。"""
+        if not self.has_ohlc:
+            return None
+        return (self.get_values(OPEN_COLUMN), self.get_values(HIGH_COLUMN),
+                self.get_values(LOW_COLUMN), self.get_values(CLOSE_COLUMN))
+
+    def get_trade_marks(self) -> np.ndarray:
+        """交易标记数组（"B" / "S" / "BS" / ""）；无此列时返回空数组。"""
+        if self._df is None or TRADE_COLUMN not in self._df.columns:
+            return np.array([], dtype=object)
+        return np.array([str(x).strip() if pd.notna(x) else ""
+                         for x in self._df[TRADE_COLUMN]], dtype=object)
+
     def get_label_values(self, column: str) -> np.ndarray:
         """按列名返回标签数组（非标签列或无数据时返回空数组）。"""
         if column == PEAK_LABEL_COLUMN:
@@ -166,6 +216,8 @@ class DataStore:
             return self.get_jump_labels()
         if column == ENCLOSE_LABEL_COLUMN:
             return self.get_enclose_labels()
+        if column == OL_LABEL_COLUMN:
+            return self.get_ol_labels()
         return np.array([], dtype=object)
 
     def get_title_info(self) -> dict:
@@ -193,6 +245,7 @@ class DataStore:
         self._peak_labels = np.array([], dtype=object)
         self._jump_labels = np.array([], dtype=object)
         self._enclose_labels = np.array([], dtype=object)
+        self._ol_labels = np.array([], dtype=object)
         for col in self._df.columns:
             if col == PEAK_LABEL_COLUMN:
                 self._peak_labels = np.array(
@@ -208,6 +261,12 @@ class DataStore:
                 continue
             if col == ENCLOSE_LABEL_COLUMN:
                 self._enclose_labels = np.array(
+                    [str(x) if pd.notna(x) else "" for x in self._df[col]],
+                    dtype=object,
+                )
+                continue
+            if col == OL_LABEL_COLUMN:
+                self._ol_labels = np.array(
                     [str(x) if pd.notna(x) else "" for x in self._df[col]],
                     dtype=object,
                 )

@@ -11,10 +11,15 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
+from ..business.chart_model import Series
 from ..business.data_store import (
     CLOSE_COLUMN,
     ENCLOSE_LABEL_COLUMN,
+    HIGH_COLUMN,
+    HOLDING_COLUMN,
     JUMP_LABEL_COLUMN,
+    LOW_COLUMN,
+    OL_LABEL_COLUMN,
     PEAK_LABEL_COLUMN,
 )
 from .chart_utils import calc_ticks, format_tick, series_range, short_date
@@ -51,6 +56,9 @@ JUMP_LABEL_COLORS = {"I": QColor("#f58231"), "D": QColor("#4363d8")}
 # 包围标签：仅绘制 R（阳包阴）/ G（阴包阳）；绘制在跳开标签上方
 ENCLOSE_LABELS_DRAWN = ("R", "G")
 ENCLOSE_LABEL_COLORS = {"R": QColor("#911eb4"), "G": QColor("#008080")}
+# 一字板标签：仅绘制 Y；绘制在最上层
+OL_LABELS_DRAWN = ("Y",)
+OL_LABEL_COLORS = {"Y": QColor("#f032e6")}
 # 峰值标签颜色：T 红 / B 绿
 PEAK_LABEL_COLORS = {"T": QColor("#e6194b"), "B": QColor("#3cb44b")}
 # 标签之间的垂直间隙
@@ -59,37 +67,36 @@ LABEL_STACK_GAP = 2.0
 
 def label_stack_tops(bottom: float, top_limit: float, size: float,
                      has_peak: bool, has_jump: bool, has_enclose: bool = False,
-                     gap: float = LABEL_STACK_GAP
-                     ) -> tuple[float | None, float | None, float | None]:
-    """计算同一交易日“峰值 / 跳开 / 包围”标签的顶边 y 坐标。
+                     has_ol: bool = False, gap: float = LABEL_STACK_GAP
+                     ) -> tuple[float | None, float | None, float | None,
+                                float | None]:
+    """计算同一交易日各标签的顶边 y 坐标。
 
-    层级（自下而上）：收盘价 → 峰值标签 → 跳开标签 → 包围标签。
+    层级（自下而上）：收盘价 → 峰值 → 跳开 → 包围 → 一字板(OL)。
     - bottom：标签列底边（收盘价上方 3px 处）
     - top_limit：绘图区上边界；所需高度超出时，所有标签整体下移
-    返回 (peak_top, jump_top, enclose_top)；对应标签不存在时返回 None。
+    返回 (peak_top, jump_top, enclose_top, ol_top)；对应标签不存在时为 None。
     保证同时存在时不重叠：上层顶边 + size + gap <= 下层顶边。
     """
-    levels = int(bool(has_peak)) + int(bool(has_jump)) + int(bool(has_enclose))
+    flags = (bool(has_peak), bool(has_jump), bool(has_enclose), bool(has_ol))
+    levels = sum(flags)
     if levels == 0:
-        return None, None, None
+        return None, None, None, None
     need = size * levels + gap * (levels - 1)
     if bottom - need < top_limit:
         # 空间不足：整体下移，保证全部可见且顺序不变
         bottom = top_limit + need
 
     cur = bottom - size
-    peak_top: float | None = None
-    jump_top: float | None = None
-    enclose_top: float | None = None
-    if has_peak:
-        peak_top = max(cur, top_limit)
-        cur = peak_top - size - gap
-    if has_jump:
-        jump_top = max(cur, top_limit)
-        cur = jump_top - size - gap
-    if has_enclose:
-        enclose_top = max(cur, top_limit)
-    return peak_top, jump_top, enclose_top
+    tops: list[float | None] = []
+    for flag in flags:
+        if flag:
+            top = max(cur, top_limit)
+            cur = top - size - gap
+        else:
+            top = None
+        tops.append(top)
+    return tuple(tops)  # (peak, jump, enclose, ol)
 
 
 class SubWinWidget(QWidget):
@@ -219,19 +226,145 @@ class SubWinWidget(QWidget):
         plot = self._plot_rect()
         dates = model.data_store.get_dates()
 
-        left_series = self.subwin.series_of_side("left")
         right_series = self.subwin.series_of_side("right")
+        ohlc = self._ohlc()
+        if ohlc is not None:
+            # K 线窗口：用最高 / 最低价序列计算纵轴范围（不画折线）
+            _, high, low, _ = ohlc
+            left_series = [Series(HIGH_COLUMN, "left", "#e6194b", high),
+                           Series(LOW_COLUMN, "left", "#3cb44b", low)]
+        else:
+            left_series = self.subwin.series_of_side("left")
 
         self._draw_title_legend(painter, plot)
         self._draw_vgrid(painter, plot, show, dense)
         self._draw_hgrid(painter, plot, left_series, right_series, offset, show)
         self._draw_highlight(painter, plot, offset, show)
-        self._draw_series_lines(painter, plot, left_series, right_series, offset, show, dense)
+        if ohlc is not None:
+            self._draw_candles(painter, plot, offset, show, ohlc, dense)
+            self._draw_trade_marks(painter, plot, offset, show, ohlc)
+        else:
+            self._draw_series_lines(painter, plot, left_series, right_series,
+                                    offset, show, dense)
         self._draw_peak_labels(painter, plot, offset, show)
         self._draw_axis_ticks(painter, plot, left_series, right_series, offset, show)
         self._draw_date_axis(painter, plot, dates, offset, show)
         self._draw_border(painter, plot)
         painter.end()
+
+    # ------------------------------------------------------------------
+    # 纵轴范围（柱状窗口强制包含 0 基线）
+    # ------------------------------------------------------------------
+    def _range(self, series_list, offset: int, show: int):
+        vmin, vmax = series_range(series_list, offset, show)
+        if vmin is None:
+            return None, None
+        if self.subwin is not None and getattr(self.subwin, "kind", "line") == "bar":
+            vmin = min(vmin, 0.0)
+            vmax = max(vmax, 0.0)
+        return vmin, vmax
+
+    def _ohlc(self):
+        """K 线窗口的 (open, high, low, close)；非 K 线窗口或无开高低收列时返回 None。"""
+        if self.subwin is None or getattr(self.subwin, "kind", "line") != "candle":
+            return None
+        return self._model.data_store.get_ohlc()
+
+    def _price_range(self, ohlc, offset: int, show: int):
+        """K 线纵轴范围：可见窗口内最低价 ~ 最高价，留 5% 边距。"""
+        _, high, low, _ = ohlc
+        vmin = vmax = None
+        for arr in (high, low):
+            seg = np.asarray(arr[offset:offset + show], dtype=float)
+            seg = seg[np.isfinite(seg)]
+            if seg.size == 0:
+                continue
+            lo, hi = float(seg.min()), float(seg.max())
+            vmin = lo if vmin is None else min(vmin, lo)
+            vmax = hi if vmax is None else max(vmax, hi)
+        if vmin is None:
+            return None, None
+        pad = (vmax - vmin) * 0.05 or (abs(vmax) * 0.02 or 0.01)
+        return vmin - pad, vmax + pad
+
+    # ------------------------------------------------------------------
+    # K 线 + 交易标记（模拟盘记录文件）
+    # ------------------------------------------------------------------
+    def _draw_candles(self, painter: QPainter, plot: QRectF, offset: int,
+                      show: int, ohlc, dense: bool) -> None:
+        open_, high, low, close = ohlc
+        vmin, vmax = self._price_range(ohlc, offset, show)
+        if vmin is None or vmax <= vmin:
+            return
+        col_w = self._col_width(plot)
+        body_w = max(1.0, min(col_w * 0.62, 14.0))
+        up_color = QColor("#e6194b")    # 阳线（收 >= 开）红
+        down_color = QColor("#3cb44b")  # 阴线（收 < 开）绿
+        for i in range(show):
+            idx = offset + i
+            if idx < 0 or idx >= len(close):
+                continue
+            o, h, l, c = open_[idx], high[idx], low[idx], close[idx]
+            if not (np.isfinite(o) and np.isfinite(h)
+                    and np.isfinite(l) and np.isfinite(c)):
+                continue
+            x = plot.left() + (i + 0.5) * col_w
+            y = lambda v: plot.bottom() - (v - vmin) / (vmax - vmin) * plot.height()  # noqa: E731
+            color = up_color if c >= o else down_color
+            pen = QPen(color, 1)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(x, y(h)), QPointF(x, y(l)))
+            top, bottom = (y(c), y(o)) if c >= o else (y(o), y(c))
+            painter.fillRect(QRectF(x - body_w / 2.0, top, body_w,
+                                    max(1.0, bottom - top)), color)
+
+    def _draw_trade_marks(self, painter: QPainter, plot: QRectF, offset: int,
+                          show: int, ohlc) -> None:
+        """在最低价下方画 B（红，向上），在最高价上方画 S（绿，向下）。"""
+        marks = self._model.data_store.get_trade_marks()
+        if len(marks) == 0:
+            return
+        _, high, low, close = ohlc
+        vmin, vmax = self._price_range(ohlc, offset, show)
+        if vmin is None or vmax <= vmin:
+            return
+        col_w = self._col_width(plot)
+        size = 7.0
+        for i in range(show):
+            idx = offset + i
+            if idx < 0 or idx >= len(marks) or idx >= len(close):
+                continue
+            mark = str(marks[idx]).strip().upper()
+            if not mark:
+                continue
+            x = plot.left() + (i + 0.5) * col_w
+            if "B" in mark:
+                base = low[idx] if np.isfinite(low[idx]) else close[idx]
+                y = plot.bottom() - (base - vmin) / (vmax - vmin) * plot.height() + size
+                self._draw_arrow(painter, x, y, size, True, QColor("#ff3b30"))
+            if "S" in mark:
+                base = high[idx] if np.isfinite(high[idx]) else close[idx]
+                y = plot.bottom() - (base - vmin) / (vmax - vmin) * plot.height() - size
+                self._draw_arrow(painter, x, y, size, False, QColor("#00b050"))
+
+    def _draw_arrow(self, painter: QPainter, x: float, y: float, size: float,
+                    up: bool, color: QColor) -> None:
+        path = QPainterPath()
+        if up:
+            path.moveTo(x, y - size)
+            path.lineTo(x - size * 0.62, y + size * 0.45)
+            path.lineTo(x + size * 0.62, y + size * 0.45)
+        else:
+            path.moveTo(x, y + size)
+            path.lineTo(x - size * 0.62, y - size * 0.45)
+            path.lineTo(x + size * 0.62, y - size * 0.45)
+        path.closeSubpath()
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawPath(path)
+        painter.restore()
 
     def _draw_title_legend(self, painter: QPainter, plot: QRectF) -> None:
         # 标题行（左上角）
@@ -288,7 +421,7 @@ class SubWinWidget(QWidget):
     def _draw_hgrid(self, painter: QPainter, plot: QRectF,
                     left_series, right_series, offset: int, show: int) -> None:
         src = left_series or right_series
-        vmin, vmax = series_range(src, offset, show)
+        vmin, vmax = self._range(src, offset, show)
         if vmin is None:
             return
         pen = QPen(COLOR_GRID, 1, Qt.PenStyle.DotLine)
@@ -326,11 +459,11 @@ class SubWinWidget(QWidget):
 
     def _draw_peak_labels(self, painter: QPainter, plot: QRectF,
                           offset: int, show: int) -> None:
-        """在“收盘价”上方绘制已勾选的峰值 / 跳开 / 包围标签。
+        """在“收盘价”上方绘制已勾选的标签。
 
         层级（自下而上）：
             收盘价 → 峰值标签（T 红 / B 绿） → 跳开标签（I 橙 / D 蓝）
-            → 包围标签（R 紫 / G 青）
+            → 包围标签（R 紫 / G 青） → 一字板标签（Y 洋红）
         只有 sub_win.labels 中启用的标签才绘制（在“添加数据”中勾选）；
         同一交易日多种标签并存时按上述层级叠加，互不重叠。
         """
@@ -344,13 +477,16 @@ class SubWinWidget(QWidget):
         peaks = store.get_peak_labels()
         jumps = store.get_jump_labels()
         encloses = store.get_enclose_labels()
+        ols = store.get_ol_labels()
         has_peak = (PEAK_LABEL_COLUMN in enabled
                     and peaks is not None and len(peaks) > 0)
         has_jump = (JUMP_LABEL_COLUMN in enabled
                     and jumps is not None and len(jumps) > 0)
         has_enclose = (ENCLOSE_LABEL_COLUMN in enabled
                        and encloses is not None and len(encloses) > 0)
-        if not has_peak and not has_jump and not has_enclose:
+        has_ol = (OL_LABEL_COLUMN in enabled
+                  and ols is not None and len(ols) > 0)
+        if not has_peak and not has_jump and not has_enclose and not has_ol:
             return
         vmin, vmax = series_range([close_series], offset, show)
         if vmin is None:
@@ -371,19 +507,23 @@ class SubWinWidget(QWidget):
             jump = str(jumps[idx]).strip() if has_jump and idx < len(jumps) else ""
             enclose = (str(encloses[idx]).strip()
                        if has_enclose and idx < len(encloses) else "")
+            ol = str(ols[idx]).strip() if has_ol and idx < len(ols) else ""
             if peak not in PEAK_LABELS_DRAWN:
                 peak = ""
             if jump not in JUMP_LABELS_DRAWN:
                 jump = ""
             if enclose not in ENCLOSE_LABELS_DRAWN:
                 enclose = ""
-            if not peak and not jump and not enclose:
+            if ol not in OL_LABELS_DRAWN:
+                ol = ""
+            if not peak and not jump and not enclose and not ol:
                 continue
             x = plot.left() + (i + 0.5) * col_w
             y = plot.bottom() - (float(v) - vmin) / (vmax - vmin) * plot.height()
             bottom = y - 3.0  # 标签列底边，紧贴收盘价上方
-            peak_top, jump_top, enclose_top = label_stack_tops(
-                bottom, plot.top(), size, bool(peak), bool(jump), bool(enclose), gap)
+            peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+                bottom, plot.top(), size, bool(peak), bool(jump),
+                bool(enclose), bool(ol), gap)
 
             if peak:
                 self._draw_label_marker(painter, x, peak_top, size, peak,
@@ -394,6 +534,9 @@ class SubWinWidget(QWidget):
             if enclose:
                 self._draw_label_marker(painter, x, enclose_top, size, enclose,
                                         ENCLOSE_LABEL_COLORS[enclose])
+            if ol:
+                self._draw_label_marker(painter, x, ol_top, size, ol,
+                                        OL_LABEL_COLORS[ol])
 
     def _draw_label_marker(self, painter: QPainter, x: float, top: float,
                            size: float, lab: str, color: QColor) -> None:
@@ -415,13 +558,18 @@ class SubWinWidget(QWidget):
                    offset: int, show: int, dense: bool) -> None:
         if not series_list:
             return
-        vmin, vmax = series_range(series_list, offset, show)
+        vmin, vmax = self._range(series_list, offset, show)
         if vmin is None:
             return
+        is_bar = self.subwin is not None and getattr(self.subwin, "kind", "line") == "bar"
         col_w = self._col_width(plot)
         for s in series_list:
             arr = s.values
             if len(arr) == 0:
+                continue
+            # 柱状窗口：左侧持仓股数画柱状图（0 基线），其余仍画折线
+            if is_bar and s.column == HOLDING_COLUMN:
+                self._draw_bars(painter, plot, s, vmin, vmax, offset, show, col_w)
                 continue
             color = QColor(s.color)
             path = QPainterPath()
@@ -473,9 +621,33 @@ class SubWinWidget(QWidget):
         self._draw_tick_side(painter, plot, right_series, offset, show,
                              side="right")
 
+    def _draw_bars(self, painter: QPainter, plot: QRectF, s, vmin: float,
+                   vmax: float, offset: int, show: int, col_w: float) -> None:
+        """柱状图（从 0 基线向上 / 向下）。"""
+        arr = s.values
+        base = 0.0 if vmin <= 0.0 <= vmax else vmin
+        y_base = plot.bottom() - (base - vmin) / (vmax - vmin) * plot.height()
+        bar_w = max(1.0, col_w * 0.55)
+        color = QColor(s.color)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for i in range(show):
+            idx = offset + i
+            if idx < 0 or idx >= len(arr):
+                continue
+            v = arr[idx]
+            if not np.isfinite(v) or v == 0:
+                continue
+            x = plot.left() + (i + 0.5) * col_w
+            y = plot.bottom() - (float(v) - vmin) / (vmax - vmin) * plot.height()
+            painter.drawRect(QRectF(x - bar_w / 2.0, min(y, y_base),
+                                    bar_w, abs(y_base - y)))
+        painter.restore()
+
     def _draw_tick_side(self, painter: QPainter, plot: QRectF, series_list,
                         offset: int, show: int, side: str) -> None:
-        vmin, vmax = series_range(series_list, offset, show)
+        vmin, vmax = self._range(series_list, offset, show)
         if vmin is None:
             return
         ticks = calc_ticks(vmin, vmax)

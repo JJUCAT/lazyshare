@@ -47,6 +47,8 @@ JUMP_DOWN = "D"  # T 日最高价 < T-1 日最低价：跳跌
 ENCLOSE_COL = "包围标签"
 ENCLOSE_BULL = "R"  # 阳包阴：T-1 为阴线，T 日完全包裹 T-1 实体
 ENCLOSE_BEAR = "G"  # 阴包阳：T-1 为阳线，T 日完全包裹 T-1 实体
+OL_COL = "OL"       # 一字板标签
+OL_YES = "Y"        # 一字板（最高=最低=开盘=收盘）
 
 # 原始数据列名
 COL_DATE = "日期"
@@ -111,6 +113,8 @@ OUTPUT_COLUMNS = [
     JUMP_COL,
     # 包围标签：阳包阴（R）/ 阴包阳（G），其余为空
     ENCLOSE_COL,
+    # 一字板标签：最高价=最低价=开盘价=收盘价 时标记 Y，其余为空
+    OL_COL,
     # 当日是否 ST（原始数据的"是否ST"列）：ST 股同样生成预处理数据
     # （能计算的指标全部计算），由训练/预测侧据此排除。
     "是否ST",
@@ -208,6 +212,18 @@ def compute_enclose_labels(open_: pd.Series, close: pd.Series) -> pd.Series:
             & (close < prev_open))
     labels[bull.fillna(False).to_numpy(dtype=bool)] = ENCLOSE_BULL
     labels[bear.fillna(False).to_numpy(dtype=bool)] = ENCLOSE_BEAR
+    return labels
+
+
+def compute_one_line_label(open_: pd.Series, high: pd.Series,
+                           low: pd.Series, close: pd.Series) -> pd.Series:
+    """一字板标签 OL（见 preprocess_plan.md）。
+
+    H = L = O = C（全天只有一个成交价）时标记为 Y，其余为空字符串。
+    """
+    labels = pd.Series("", index=close.index, dtype=object)
+    same = ((high == low) & (high == open_) & (high == close))
+    labels[same.fillna(False).to_numpy(dtype=bool)] = OL_YES
     return labels
 
 

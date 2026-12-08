@@ -116,28 +116,55 @@ class GuiSmokeTest(unittest.TestCase):
         size = 14.0
         eps = 1e-6
         # 只有峰值标签
-        peak_top, jump_top, enclose_top = label_stack_tops(300.0, 10.0, size, True, False)
+        peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+            300.0, 10.0, size, True, False)
         self.assertAlmostEqual(peak_top, 286.0)
         self.assertIsNone(jump_top)
         self.assertIsNone(enclose_top)
+        self.assertIsNone(ol_top)
         # 只有跳开标签
-        peak_top, jump_top, enclose_top = label_stack_tops(300.0, 10.0, size, False, True)
+        peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+            300.0, 10.0, size, False, True)
         self.assertIsNone(peak_top)
         self.assertAlmostEqual(jump_top, 286.0)
+        # 只有一字板标签
+        peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+            300.0, 10.0, size, False, False, False, True)
+        self.assertAlmostEqual(ol_top, 286.0)
+        self.assertIsNone(peak_top)
         # 峰值 + 跳开：跳开在上、峰值在下，互不相交
-        peak_top, jump_top, _ = label_stack_tops(300.0, 10.0, size, True, True)
+        peak_top, jump_top, _, _ = label_stack_tops(300.0, 10.0, size, True, True)
         self.assertLessEqual(jump_top + size, peak_top + eps)
         # 三层（峰值 / 跳开 / 包围）：包围在上，依次向下
-        peak_top, jump_top, enclose_top = label_stack_tops(
+        peak_top, jump_top, enclose_top, _ = label_stack_tops(
             300.0, 10.0, size, True, True, True)
         self.assertLessEqual(enclose_top + size, jump_top + eps)
         self.assertLessEqual(jump_top + size, peak_top + eps)
-        # 空间不足（三层贴顶）：整体下移，仍不重叠且在绘图区内
-        peak_top, jump_top, enclose_top = label_stack_tops(
-            15.0, 10.0, size, True, True, True)
-        self.assertGreaterEqual(enclose_top, 10.0 - eps)
+        # 四层（再叠加一字板）：一字板在最上
+        peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+            300.0, 10.0, size, True, True, True, True)
+        self.assertLessEqual(ol_top + size, enclose_top + eps)
         self.assertLessEqual(enclose_top + size, jump_top + eps)
         self.assertLessEqual(jump_top + size, peak_top + eps)
+        # 空间不足（四层贴顶）：整体下移，仍不重叠且在绘图区内
+        peak_top, jump_top, enclose_top, ol_top = label_stack_tops(
+            15.0, 10.0, size, True, True, True, True)
+        self.assertGreaterEqual(ol_top, 10.0 - eps)
+        self.assertLessEqual(ol_top + size, enclose_top + eps)
+        self.assertLessEqual(enclose_top + size, jump_top + eps)
+        self.assertLessEqual(jump_top + size, peak_top + eps)
+
+    def test_ol_label_render(self) -> None:
+        # 勾选一字板标签 OL
+        self.model.add_series(["收盘价", "OL"], side="left")
+        self.win.show()
+        self.app.processEvents()
+        chart = self.win._chart_win
+        ols = self.store.get_ol_labels()
+        self.assertGreaterEqual(int((ols == "Y").sum()), 1)
+        img = chart.grab().toImage()
+        self.assertFalse(img.isNull())
+        self.assertGreater(color_pixel_count(img, "#f032e6"), 0)
 
     def test_enclose_label_render(self) -> None:
         # 勾选三种标签 → 三层堆叠绘制
@@ -183,6 +210,7 @@ class GuiSmokeTest(unittest.TestCase):
         self.assertIn("峰值标签（标注）", texts)
         self.assertIn("跳开标签（标注）", texts)
         self.assertIn("包围标签（标注）", texts)
+        self.assertIn("OL（标注）", texts)
         # 勾选标签后返回真实列名（去掉“（标注）”后缀）
         peak_item = next(i for i in items if i.text() == "峰值标签（标注）")
         peak_item.setCheckState(Qt.CheckState.Checked)
