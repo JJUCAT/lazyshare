@@ -10,6 +10,9 @@
 1. 在 test_output 创建 pred-<date> 目录（date 为当前日期）
 2. 读取 config/classify_train.json
 3. 遍历 data_source，切片最新 seq_len 天数据保存到 pred-<date>/dataset
+   （切片后比对 share 最新交易日：preprocessed 滞后时在报告顶部标注
+    "数据状态: 滞后 N 个交易日"，提示先跑 scripts/preprocess.py --update
+    再重跑推理，避免用滞后一天的窗口 / 标签锚点做决策）
 4. 用最新模型推理，仅分类最新一天的标签
 5. 分类结果只看 T / B，剔除退市/ST 股，分别列出置信度前 10 的 T 标签股票
    和 B 标签股票，及其置信度，按置信度从高到低保存到 pred-<date>/prediction.log
@@ -40,7 +43,11 @@ import numpy as np
 import pandas as pd
 
 from src.prediction.watch import DEFAULT_WATCH, build_watch_lines
-from src.prediction.weather import build_weather_lines_from_file
+from src.prediction.weather import (
+    build_weather_lines_from_file,
+    get_weather_path,
+    load_weather_table,
+)
 from src.train.data import DATE_COL, DEFAULT_CONFIG, load_config
 from src.train.norm import apply_batch_tfms
 
@@ -126,6 +133,57 @@ def is_delisted_or_st(name: str) -> bool:
     """按股票名称判断是否退市或 ST 股（名称含"退"或"ST"，如 退市苏吴 / *ST 某某）。"""
     name = (name or "").strip()
     return "退" in name or "ST" in name.upper()
+
+
+def load_share_calendar(weather_path: Path | None) -> list[str]:
+    """share 的交易日序列（升序）。
+
+    weather.csv 由 scripts/update.py 在更新完 share 后从全部个股重建，
+    行 = 交易日，故其日期列可直接当作 share 的交易日历，
+    不必扫描数千个股文件。文件缺失 / 不可读时返回空列表。
+    """
+    table = load_weather_table(weather_path) if weather_path else None
+    if table is None:
+        return []
+    return [str(d).strip() for d in table[DATE_COL].tolist()]
+
+
+def load_share_calendar_from_config(config_path: Path) -> list[str]:
+    """从原始配置文件读 weather.csv 路径并返回 share 交易日历（升序）。
+
+    train.data.load_config 返回的归一化配置会丢弃顶层 "weather" 路径，
+    因此这里直接读原始 JSON（与 build_weather_lines_from_file 一致）。
+    """
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as exc:
+        logging.warning("读取配置文件失败，跳过数据新鲜度检查: %s (%s)",
+                        config_path, exc)
+        return []
+    return load_share_calendar(get_weather_path(raw))
+
+
+def data_status(pre_latest: str | None,
+                calendar: list[str]) -> tuple[str | None, int]:
+    """返回 (报告顶部的"数据状态"说明行, 滞后交易日数)。
+
+    pre_latest : preprocessed 的最新交易日，即本次推理窗口的尾端日期
+                 （模型输出的标签锚点就是这一天的开盘价）
+    calendar   : share 的交易日历（升序）
+    滞后交易日数 = 日历中严格晚于 pre_latest 的交易日数量。为 0 表示预处理
+    已跟上 share 最新交易日；大于 0 说明 data_source 未更新，推理窗口与标签
+    锚点都滞后，应先运行 scripts/preprocess.py --update 再重跑。
+    """
+    if not calendar or not pre_latest:
+        return None, 0
+    share_latest = calendar[-1]
+    if share_latest <= pre_latest:
+        return f"数据状态: 已同步（share 最新 {share_latest}）", 0
+    stale = sum(1 for d in calendar if d > pre_latest)
+    return (f"数据状态: 滞后 {stale} 个交易日"
+            f"（share 最新 {share_latest}，预处理好 {pre_latest}）"
+            f"—— 请先运行 scripts/preprocess.py --update 后重跑推理"), stale
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -269,6 +327,15 @@ def main(argv: list[str] | None = None) -> int:
     removed_desc = (f"剔除退市/ST {removed_name} 条，停更 {removed_stale} 条"
                     if removed_stale else f"剔除退市/ST {removed_name} 条")
 
+    # 数据新鲜度：preprocessed 是否已跟上 share 最新交易日（weather.csv 末行）。
+    # data_source 是 preprocessed 而非 share，滞后时窗口尾端与标签锚点都会晚一天
+    calendar = load_share_calendar_from_config(args.config)
+    pre_latest = global_latest.isoformat() if global_latest else None
+    status, stale_days = data_status(pre_latest, calendar)
+    if stale_days:
+        logging.warning("%s（本次推理窗口尾端 / 标签锚点 = %s）",
+                        status, pre_latest)
+
     # 写 prediction.log：剔除退市/ST/停更后，分别列出置信度前 top_n 的 T / B 标签股票
     log_path = out_root / "prediction.log"
     tb_t = [r for r in tb if r["pred"] == "T"]
@@ -280,10 +347,14 @@ def main(argv: list[str] | None = None) -> int:
         f"数据源: {cfg['data_source']}",
         f"窗口长度(seq_len): {seq_len}",
         f"预测交易日: {rows[0]['date'] if rows else '-'}",
+    ]
+    if status:
+        lines.append(status)
+    lines.extend([
         f"股票总数: {len(rows)}，T/B 命中: {len(tb_all)}（{removed_desc}），"
         f"其中 T {len(tb_t)}、B {len(tb_b)}",
         "",
-    ]
+    ])
     header = (f"{'排名':<6}{'股票代码':<10}{'股票名称':<16}{'预测':<6}"
               f"{'置信度':<10}{'交易日'}")
     for label, group in (("T", tb_t), ("B", tb_b)):

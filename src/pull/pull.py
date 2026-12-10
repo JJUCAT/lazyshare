@@ -161,6 +161,13 @@ def main(argv: list[str] | None = None) -> int:
             wait = frequency + random.uniform(0, 1)
             time.sleep(wait)
 
+    failed = len(to_pull) - pulled
+    if failed:
+        # 非 0 退出码让上层编排（src/run.py）感知"数据可能不完整"：
+        # 下游 preprocess / predict 不应静默用旧数据继续生成报告
+        logging.error("完成：拉取 %d 个文件，失败 %d 个，共 %d 个待拉取",
+                      pulled, failed, len(to_pull))
+        return 2
     logging.info("完成：拉取 %d 个文件，共 %d 个待拉取", pulled, len(to_pull))
     return 0
 
