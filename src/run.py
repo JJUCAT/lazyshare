@@ -11,10 +11,9 @@
                    推理并发出"昨天视角"的预测报告
     4. retrain   : 仅 3/6/9/12 月的首个工作日：更新 dataset 并训练新模型
     5. predict   : 使用 prediction.sh 估计最新股票标签
-    6. boll      : 布林带交易筛选（买入信号 → 更新 config/watch.json 的 boll_watch，
-                   并把「布林带交易」章节追加到 prediction.log）
-    7. mail      : 把预测报告（含布林带交易）发邮件到目标邮箱（config/mail.json）
-    8. cleanup   : 清理 test_output 旧预测目录（仅保留最近 KEEP_TEST_OUTPUT_DAYS 天）
+    6. mail      : 把预测报告（pred-<date>/prediction.log）发邮件到目标邮箱
+                   （config/mail.json）
+    7. cleanup   : 清理 test_output 旧预测目录（仅保留最近 KEEP_TEST_OUTPUT_DAYS 天）
 
 跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行：
     python3 scripts/screen_gap_up.py --top 10            # 仅生成报告，不发邮件
@@ -55,16 +54,10 @@ DEFAULT_PULL_CONFIG = PROJECT_ROOT / "config" / "pull.json"
 DEFAULT_UPDATE_CONFIG = PROJECT_ROOT / "config" / "update.json"
 DEFAULT_PREPROCESS_CONFIG = PROJECT_ROOT / "config" / "preprocess.json"
 DEFAULT_PREDICT_CONFIG = PROJECT_ROOT / "config" / "classify_train.json"
-DEFAULT_WATCH_CONFIG = PROJECT_ROOT / "config" / "watch.json"
 DEFAULT_MAIL_CONFIG = PROJECT_ROOT / "config" / "mail.json"
 
 # 固定执行顺序（retrain 为条件步骤，仅季度首月首个工作日实际执行）
-# boll 必须在 predict 之后、mail 之前：它把「布林带交易」章节追加到 prediction.log，
-# 邮件正文即该文件，顺序颠倒会导致追加内容被 predict 覆盖或邮件缺失该章节。
-STEPS = ("pull", "update", "preprocess", "retrain", "predict", "boll", "mail", "cleanup")
-
-# 失败后可跳过继续的步骤（附加信息类，不应阻断主流程）
-TOLERANT_STEPS = {"boll"}
+STEPS = ("pull", "update", "preprocess", "retrain", "predict", "mail", "cleanup")
 
 # 失败不立即终止的步骤：pull 失败时 update 仍可能从 download 目录补齐数据，
 # 是否真的补齐由 preprocess 之后的数据新鲜度校验（check_preprocess_freshness）裁定
@@ -83,7 +76,6 @@ STEP_DESCRIPTION = {
     "retrain": (f"季度重训：更新 dataset 并训练新模型"
                 f"（仅 {'/'.join(str(m) for m in QUARTER_MONTHS)} 月首个工作日）"),
     "predict": "估计最新股票标签（scripts/prediction.sh）",
-    "boll": "布林带交易筛选（买入信号 → boll_watch → 追加到预测报告）",
     "mail": "发送预测报告邮件（scripts/mail.py，正文与 prediction.log 一致）",
     "cleanup": f"清理 test_output 旧预测目录（仅保留最近 {KEEP_TEST_OUTPUT_DAYS} 天）",
 }
@@ -254,10 +246,6 @@ def build_commands(python: str, args: argparse.Namespace) -> dict[str, list[str]
             "bash", str(SCRIPTS_DIR / "prediction.sh"),
             "--config", str(args.predict_config), *v,
         ],
-        "boll": [
-            python, str(SCRIPTS_DIR / "boll_watch.py"),
-            "--watch", str(args.watch_config), *v,
-        ],
         "mail": [
             python, str(SCRIPTS_DIR / "mail.py"),
             "--config", str(args.mail_config), *v,
@@ -276,9 +264,6 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"preprocess 配置文件（默认: {DEFAULT_PREPROCESS_CONFIG}）")
     parser.add_argument("--predict-config", type=Path, default=DEFAULT_PREDICT_CONFIG,
                         help=f"prediction 配置文件（默认: {DEFAULT_PREDICT_CONFIG}）")
-    parser.add_argument("--watch-config", type=Path, default=DEFAULT_WATCH_CONFIG,
-                        help=f"watch 配置（只读取 boll_watch，名单人工维护；"
-                             f"默认: {DEFAULT_WATCH_CONFIG}）")
     parser.add_argument("--mail-config", type=Path, default=DEFAULT_MAIL_CONFIG,
                         help=f"mail 配置文件（默认: {DEFAULT_MAIL_CONFIG}）")
     parser.add_argument(
@@ -293,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--force-retrain", action="store_true",
                         help="强制季度重训步骤（忽略 3/6/9/12 月首个工作日的日期判断）")
     parser.add_argument("--allow-stale", action="store_true",
-                        help="预处理数据滞后于 share 最新交易日时仍继续 predict/boll/mail"
+                        help="预处理数据滞后于 share 最新交易日时仍继续 predict/mail"
                              "（默认终止；报告中会标注滞后交易日数）")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="向子命令透传 -v 输出调试日志")
@@ -365,11 +350,6 @@ def main(argv: list[str] | None = None) -> int:
         # 复用现有入口，输出直接继承当前终端（进度日志可见）
         proc = subprocess.run(cmd, cwd=PROJECT_ROOT)
         if proc.returncode != 0:
-            # 附加信息类步骤（如布林带）失败时只告警，不阻断主流程（邮件照常发送）
-            if step in TOLERANT_STEPS:
-                print(f"\n[{step}] 失败（退出码 {proc.returncode}），"
-                      f"该步骤为附加信息，跳过并继续后续步骤。", file=sys.stderr)
-                continue
             # pull 失败不立即终止：update 仍可能从 download 目录补齐数据，
             # 是否真的补齐交给 preprocess 之后的新鲜度校验裁定
             if step in SOFT_FAIL_STEPS:
@@ -391,9 +371,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             print(f"  新鲜度校验失败: {detail}", file=sys.stderr)
             if not args.allow_stale:
-                print("  后续 predict/boll/mail 会基于滞后数据生成并发送报告，已终止。\n"
+                print("  后续 predict/mail 会基于滞后数据生成并发送报告，已终止。\n"
                       "  处理办法: 等数据源可用后重新执行\n"
-                      "      python3 scripts/run.py --steps pull,update,preprocess,predict,boll,mail\n"
+                      "      python3 scripts/run.py --steps pull,update,preprocess,predict,mail\n"
                       "  若确认可以接受数据滞后，加 --allow-stale 强制继续"
                       "（预测报告顶部会标注滞后交易日数）。", file=sys.stderr)
                 return STALE_EXIT_CODE

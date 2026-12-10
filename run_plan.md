@@ -31,13 +31,13 @@ preprocessed 停在上一交易日，predict 切出的窗口尾端（= 标签锚
    但 preprocess 成功后立即校验
        share 最新交易日  ← config/preprocess.json 的 weather.csv 末行日期
        preprocessed 最新日 ← 抽样个股 CSV 末尾日期的最大值
-   两者不一致 → 终止后续 retrain/predict/boll/mail（退出码 3），提示重跑
+   两者不一致 → 终止后续 retrain/predict/mail（退出码 3），提示重跑
    pull,update,preprocess；确认可接受滞后时可加 --allow-stale 强制继续。
 2. src/prediction/predict.py：无论通过 run.py 还是直接调用，报告顶部都会写
       数据状态: 滞后 N 个交易日（share 最新 X，预处理好 Y）
    已同步时写"数据状态: 已同步（share 最新 X）"。
 
 修复流程（正常）：等数据源可用后
-    python3 scripts/run.py --steps pull,update,preprocess,predict,boll,mail
+    python3 scripts/run.py --steps pull,update,preprocess,predict,mail
 若 preprocess 已补齐而只差报告：
-    python3 scripts/run.py --steps predict,boll,mail
+    python3 scripts/run.py --steps predict,mail

@@ -17,13 +17,7 @@
 #     test_output/weekday*.log
 #
 # 流程步骤（由 src/run.py 编排，默认全部执行）:
-#   pull → update → preprocess → retrain(季度) → predict → boll → mail → cleanup
-#
-# boll 步骤（scripts/boll_watch.py）:
-#   - 扫描布林带买入信号（创业板 + 沪深主板），只列入邮件，不写 watch.json
-#   - 读取 config/watch.json 的 boll_watch（人工维护），列出当日上穿 2 倍/3 倍上轨的票
-#   - 「布林带交易」章节追加到 pred-<date>/prediction.log，随邮件正文一并发出
-#   - 该步骤失败只告警，不阻断后续邮件发送
+#   pull → update → preprocess → retrain(季度) → predict → mail → cleanup
 #
 # 说明：跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行:
 #   python3 scripts/screen_gap_up.py --top 10          # 仅生成报告
