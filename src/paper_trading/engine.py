@@ -68,6 +68,34 @@ def sell_shares(remaining: int, lot: int, mount: float) -> int:
     return shares
 
 
+def buy_shares(price: float, lot: int, budget: float | None) -> int:
+    """按单笔预算 budget（元）计算整手买入股数，至少 1 手。
+
+    - budget 缺省 / 非法时按 1 手；
+    - 一手金额 = price x lot；预算不足一手时忽略预算仍买 1 手；
+    - 向下取整到整手（科创板 200 股 / 其他 100 股）。
+    """
+    lot = int(lot)
+    if lot <= 0:
+        return 0
+    if budget is None:
+        return lot
+    try:
+        budget_value = float(budget)
+    except (TypeError, ValueError):
+        return lot
+    if not math.isfinite(budget_value) or budget_value <= 0:
+        return lot
+    if (price is None or not isinstance(price, (int, float))
+            or not math.isfinite(price) or price <= 0):
+        return lot
+    lot_cost = float(price) * lot
+    if lot_cost <= 0:
+        return lot
+    lots = int(math.floor(budget_value / lot_cost + 1e-9))
+    return max(1, lots) * lot
+
+
 def _finite(v) -> bool:
     return v is not None and isinstance(v, (int, float)) and math.isfinite(v)
 
@@ -89,6 +117,8 @@ class Trade:
     close_reason: str = ""
     # 已消费的最大回落档位数（下一个待判定的档位下标），一旦前进不回退
     dd_stage: int = 0
+    # 最近一次命中的最大回落档位值（如 -10 / -15 / -20），仅用于成交记录归档
+    dd_last_level: float | None = None
 
     @property
     def is_open(self) -> bool:
@@ -116,6 +146,10 @@ class Fill:
     shares: int
     trade_id: int
     reason: str = ""
+    # 触发该成交的模型置信度（仅 AI 买入 / AI 卖出有值）
+    conf: float | None = None
+    # 规则附加参数（最大回落档位值，如 -10；其它规则为空）
+    reason_value: float | None = None
 
 
 @dataclass
@@ -128,6 +162,8 @@ class Order:
     trade_id: int = -1
     shares: int = 0
     reason: str = ""
+    conf: float | None = None
+    reason_value: float | None = None
 
 
 @dataclass
@@ -209,15 +245,17 @@ class Engine:
 
     def _open_trade(self, order: Order, st, date: str, price: float) -> None:
         lot = lot_size(st.code)
+        shares = buy_shares(price, lot, self.buy_cfg.get("budget"))
         self._next_id += 1
         trade = Trade(self._next_id, st.src_name, st.code, st.name, date,
-                      price, lot, lot)
+                      price, shares, shares)
         self._trades.append(trade)
         self.result.trades.append(trade)
         self.result.fills.append(Fill(date, st.src_name, st.code, st.name,
-                                      "B", price, lot, trade.trade_id, "ai_buy"))
+                                      "B", price, shares, trade.trade_id, "ai_buy",
+                                      conf=order.conf))
         logging.info("买入 %s %s %.3f x %d 股（第 %d 笔）",
-                     date, st.src_name, price, lot, trade.trade_id)
+                     date, st.src_name, price, shares, trade.trade_id)
 
     def _fill_sell(self, order: Order, st, date: str, price: float) -> None:
         trade = next((t for t in self._trades if t.trade_id == order.trade_id), None)
@@ -234,7 +272,8 @@ class Engine:
             trade.close_reason = order.reason
         self.result.fills.append(Fill(date, st.src_name, st.code, st.name,
                                       "S", price, shares, trade.trade_id,
-                                      order.reason))
+                                      order.reason, conf=order.conf,
+                                      reason_value=order.reason_value))
         logging.info("卖出 %s %s %.3f x %d 股（第 %d 笔，%s）",
                      date, st.src_name, price, shares, trade.trade_id, order.reason)
 
@@ -266,6 +305,10 @@ class Engine:
             reason, shares = self._sell_decision(trade, st, date, allow_ai=allow_ai)
             if reason is None:
                 continue
+            conf = (self._signal_conf(date, trade.src_name)
+                    if reason == REASON_AI else None)
+            reason_value = (trade.dd_last_level
+                            if reason == REASON_MAX_DD else None)
             if reason in SAME_DAY_REASONS:
                 # 当日触发：收盘后判定命中即按当日收盘价成交（不等次日开盘）
                 price = st.value(st.close, date)
@@ -273,14 +316,16 @@ class Engine:
                     continue
                 self._fill_sell(Order("sell", trade.src_name, date,
                                       trade_id=trade.trade_id,
-                                      shares=shares, reason=reason),
+                                      shares=shares, reason=reason,
+                                      conf=conf, reason_value=reason_value),
                                 st, date, price)
                 continue
             if next_date is None:
                 continue  # 区间末由收盘价清仓处理
             self._pending.append(Order("sell", trade.src_name, date,
                                        trade_id=trade.trade_id,
-                                       shares=shares, reason=reason))
+                                       shares=shares, reason=reason,
+                                       conf=conf, reason_value=reason_value))
 
     def _sell_decision(self, trade: Trade, st, date: str,
                        allow_ai: bool = True):
@@ -351,6 +396,7 @@ class Engine:
         if hit is None:
             return None, 0
         trade.dd_stage = hit + 1  # 跨过的浅档一并消费，后续不再触发
+        trade.dd_last_level = levels[hit]  # 成交记录归档用（sell_reason 附带档位）
         if hit == len(levels) - 1:
             logging.info("最大回落 %.2f%% 触发最后一档 %s%%，清仓第 %d 笔",
                          drawdown, levels[hit], trade.trade_id)
@@ -360,6 +406,13 @@ class Engine:
         lot = lot_size(trade.code)
         return REASON_MAX_DD, sell_shares(trade.remaining, lot,
                                           DRAWDOWN_SELL_RATIO)
+
+    def _signal_conf(self, date: str, src_name: str) -> float | None:
+        sig = (self.signals.get(date) or {}).get(src_name)
+        if not sig:
+            return None
+        _, conf = sig
+        return float(conf) if conf is not None else None
 
     def _has_sell_signal(self, date: str, src_name: str) -> bool:
         sig = (self.signals.get(date) or {}).get(src_name)
@@ -372,10 +425,10 @@ class Engine:
 
     def _decide_buys(self, date: str) -> None:
         candidates = self._buy_candidates(date)
-        for src_name in candidates:
-            self._pending.append(Order("buy", src_name, date))
+        for src_name, conf in candidates:
+            self._pending.append(Order("buy", src_name, date, conf=conf))
 
-    def _buy_candidates(self, date: str) -> list[str]:
+    def _buy_candidates(self, date: str) -> list[tuple[str, float]]:
         """当天全市场买入标签信号，过滤后按置信度降序取前 top。"""
         b = self.buy_cfg
         sig = self.signals.get(date) or {}
@@ -399,7 +452,7 @@ class Engine:
                 continue
             scored.append((float(conf), src_name))
         scored.sort(key=lambda x: (-x[0], x[1]))
-        return [src for _, src in scored[:int(b["top"])]]
+        return [(src, conf) for conf, src in scored[:int(b["top"])]]
 
     def _is_new_stock(self, st, date: str, new_days: int) -> bool:
         """上市未满 new_days 个交易日视为新股。

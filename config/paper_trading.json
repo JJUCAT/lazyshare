@@ -1,6 +1,7 @@
 {
   "buy": {
     "short_selling": false,
+    "budget": 2000,
     "AI": {
       "label": "B",
       "less_confidence": 0.9,
@@ -46,6 +47,7 @@
         "收盘价",
         "成交量"
       ]
-    }
+    },
+    "paper_path": "~/data/ashare/paper_trading"
   }
 }

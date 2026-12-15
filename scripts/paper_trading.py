@@ -8,7 +8,8 @@
     3. 股票池 = record.dataset 的一级子目录；交易日历 = 池内日期并集，
        随机取 record.days 个连续交易日为交易区间，之前取 seq_len 个交易日为预热段；
     4. 逐股读取 record.preprocessed 的连续特征，对交易区间逐日推理（K 日收盘后）；
-    5. 引擎按 K+1 开盘价撮合，导出 test_output/paper_trading_record/<模型名>-<起>-<止>/*.csv。
+    5. 引擎按 K+1 开盘价撮合，导出 test_output/paper_trading_record/<模型名>-<起>-<止>/*.csv；
+    6. 同时按 record.paper_path 导出实盘每笔交易记录 CSV（文件名含模型名）。
 
 用法（推理需要 tsai conda 环境）：
     python3 scripts/paper_trading.py [--config config/paper_trading.json]
@@ -49,6 +50,7 @@ from src.paper_trading.infer import (  # noqa: E402
     load_manifest,
     resolve_params,
 )
+from src.paper_trading.paper_record import export_result_records  # noqa: E402
 from src.paper_trading.record import export_records, summarize  # noqa: E402
 from src.paper_trading.runner import build_signals  # noqa: E402
 from src.train.data import DEFAULT_CONFIG as TRAIN_CONFIG  # noqa: E402
@@ -134,12 +136,16 @@ def main(argv: list[str] | None = None) -> int:
     out_root = Path(args.out) if args.out else cfg["output"]
     out_dir, files = export_records(result, market, out_root, model_name,
                                     record["share_path"], record["share_item"])
+    paper_files = export_result_records(result, market, record["paper_path"],
+                                        model_name)
     stats = summarize(result)
     logging.info("回测完成：交易 %d 笔（已平仓 %d，未平仓 %d），成交 %d 条",
                  stats["trades"], stats["closed"], stats["open"], stats["fills"])
     logging.info("已实现利润 %.2f，组合利润（含浮盈）%.2f",
                  stats["realized_profit"], stats["total_profit"])
     logging.info("记录目录: %s（%d 个文件）", out_dir, len(files))
+    logging.info("实盘交易记录: %s（%d 个文件）", record["paper_path"],
+                 len(paper_files))
     return 0
 
 

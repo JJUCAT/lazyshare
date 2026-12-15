@@ -2,6 +2,7 @@
 {
 "buy": {
 "short_selling" // 是否做空，目前不考虑（配置为 true 时直接报错，不实现）
+"budget" // 单笔买入金额上限（元），按实际成交价取整手；一手金额超过 budget 时仍买 1 手
 "AI": {
 "label" // 买入标签，默认 "B"
 "less_confidence" // 买入标签的最低置信度
@@ -45,7 +46,8 @@
       "收盘价",
       "成交量"
     ]
-  }
+  },
+  "paper_path": "~/ws/lazyshare/paper_path"      // 实盘每笔交易记录 CSV 目录
 },
 "output": "test_output/paper_trading_record"     // 记录输出根目录（相对项目根目录）
 }
@@ -64,8 +66,11 @@
 
 # 买入策略
 
-1.模型输出标签，买入标签的股票以 K+1 日开盘价买入，其中科创板（688/689）一笔 200 股。其他一笔 100 股。
-   资金无限，不做现金约束。
+1.模型输出标签，买入标签的股票以 K+1 日开盘价买入，买入只能是整手数：科创板（688/689）
+   一手 200 股，其他一手 100 股。
+   buy.budget 是单笔买入金额上限（元），按实际成交价计算：
+   买入手数 = max(1, floor(budget / (成交价 x 一手股数)))；一手金额超过 budget 时
+   忽略预算仍买 1 手。当天 top 只股票各自独立享有 budget 预算；资金无限，不做总体现金约束。
 2.买入候选 = 当天全市场所有置信度 >= less_confidence 的买入标签信号，剔除 ST / 新股 /
    信号日收盘价 >= max_price 的股票后，按置信度从高到低取前 top 只。
 3.同一只股票可以重复买入：不同交易日的信号各自开一笔独立交易，成本 / 买入日 / 收益分别记录。
@@ -127,3 +132,42 @@
    左侧轴画持仓股票数目柱状图，右侧轴画利润曲线。
 4.用 record.models 目录中最新模型，在 record.dataset 目录中随机截取 record.days 连续的数据测试。
 5.模拟盘在每个交易日收盘后用模型推理，次日以开盘价交易。
+
+# 实盘交易记录（record.paper_path）
+
+`record.paper_path` 目录下按模型名保存每笔交易记录，单文件汇总所有股票：
+
+    <paper_path>/<模型名>-paper-trading-trades.csv
+    超过 1000 笔买入后新建 <模型名>-paper-trading-trades-2.csv（同笔买入的后续卖出
+    始终留在该笔买入所在的同一个文件）
+
+一行 = 一次卖出事件：一笔买入分 N 次卖出就写 N 行（尚未卖出时保留 1 行买入行）。
+首行携带买入字段，后续卖出行 `buy_date / buy_price / buy_shares / buy_reason / buy_conf`
+写 `-`，表示沿用同 `trade_id` 的买入行；`code / share_name` 每行重复。
+
+列项（固定顺序）：
+
+| 列 | 说明 |
+| --- | --- |
+| trade_id | 买入交易 id，记录内唯一，脚本生成；为空（手动添加买入）时自动补全 |
+| code | 股票代码，如 688001.SH / 000001.SZ |
+| share_name | 股票名 |
+| buy_date | 买入成交日 YYYY-MM-DD |
+| buy_price | 买入成交价 B |
+| buy_shares | 买入股数 |
+| buy_reason | 买入理由：`ai`（AI 买入信号）或 `MANUAL` |
+| buy_conf | 买入信号置信度（手动留空） |
+| sell_seq | 该笔买入的第几次卖出（从 1 开始） |
+| sell_date | 卖出成交日 YYYY-MM-DD |
+| sell_price | 卖出成交价 |
+| sell_shares | 卖出股数 |
+| sell_reason | 卖出理由：`timeout` / `max_take_profit` / `max_stop_loss` / `max_drawdown:<档位>` / `ai` / `eod_close` / `MANUAL` |
+| sell_conf | 卖出信号置信度（非 AI 卖出留空） |
+| remain_shares | 本次成交后的剩余股数（首行初始等于 buy_shares，清仓后为 0） |
+| high_price | 买入日至该行卖出日的最高价 H（每行快照，脚本每日刷新未清仓交易的最新一行） |
+| hold_days | 持仓交易日数（买入日为 1，每行快照） |
+| profit | 单次卖出已实现盈亏 = (sell_price - buy_price) * sell_shares（元，不含手续费） |
+
+状态机字段 `remain_shares / high_price / hold_days` 为每行快照；每日收盘后只更新
+未清仓交易的最新一行（最高价取历史最大值，hold_days 按交易日历计，买入日为 1）。
+`max_drawdown` 的档位值合并写入 `sell_reason`（如 `max_drawdown:-10`）。

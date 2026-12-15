@@ -3,6 +3,7 @@
 
 字段说明见 paper_trading.md，数值以 config/paper_trading.json 为准：
 
+    buy.budget                            单笔买入金额上限（元，按成交价取整手，至少 1 手）
     buy.AI.label / less_confidence / top   买入标签 / 最低置信度 / 全市场按置信度取前 top
     buy.prohibitions.max_price            信号日收盘价 >= max_price 的股票不买
     buy.prohibitions.ST / new             true 表示禁止（解析后改名为 avoid_st / avoid_new）
@@ -16,6 +17,7 @@
     record.preprocessed                   预处理目录（逐日连续特征，推理用）
     record.days                           交易区间长度（交易日）
     record.share.path / share.item        原始行情目录（开高低价）/ 导出列
+    record.paper_path                     实盘每笔交易记录 CSV 目录（按模型名分文件）
     output                                记录输出根目录
 
 已废弃字段：sell.window / sell.win_take_profit / sell.win_stop_loss（滑动窗口止盈止损
@@ -142,11 +144,12 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     测试用临时目录时可置 False。
 
     返回 dict：
-        buy     : {short_selling, label, less_confidence, top,
+        buy     : {short_selling, budget, label, less_confidence, top,
                    max_price, avoid_st, avoid_new, new_days}
         sell    : {timeout, max_take_profit, max_stop_loss, max_drawdown,
                    label, less_confidence, mount}
-        record  : {models, dataset, preprocessed, days, share_path, share_item}
+        record  : {models, dataset, preprocessed, days, share_path, share_item,
+                   paper_path}
         output  : Path（记录输出根目录）
     """
     config_path = Path(config_path)
@@ -164,6 +167,16 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     if short_selling:
         raise NotImplementedError(
             "buy.short_selling=true（做空）尚未实现，目前只支持做多")
+
+    # 单笔买入金额上限（元）：缺省 None 时保持一手；按成交价向下取整手，至少 1 手
+    budget_raw = buy_raw.get("budget")
+    if budget_raw is None:
+        budget = None
+    else:
+        budget = _num(budget_raw, "buy.budget")
+        if budget <= 0:
+            raise ValueError(
+                f"paper_trading.buy.budget 必须 > 0，当前 {budget}")
 
     buy_ai = buy_raw.get("AI") or {}
     buy_label = str(buy_ai.get("label") or "B").strip()
@@ -227,6 +240,9 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     preprocessed = _path(record_raw.get("preprocessed"), "record.preprocessed")
     share_path = _path(share_raw.get("path"), "record.share.path")
     share_item = [str(c) for c in (share_raw.get("item") or [])]
+    # 实盘每笔交易记录 CSV 目录：不存在时由记录模块按需创建
+    paper_path = _path(record_raw.get("paper_path"), "record.paper_path",
+                       PROJECT_ROOT / "paper_path")
 
     output = _path(cfg.get("output"), "output", DEFAULT_OUTPUT)
 
@@ -241,6 +257,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     return {
         "buy": {
             "short_selling": False,
+            "budget": budget,
             "label": buy_label,
             "less_confidence": buy_conf,
             "top": top,
@@ -265,6 +282,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
             "days": days,
             "share_path": share_path,
             "share_item": share_item,
+            "paper_path": paper_path,
         },
         "output": output,
     }
