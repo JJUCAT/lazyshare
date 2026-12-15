@@ -20,11 +20,11 @@
       -15,
       -20
     ],
-    "max_take_profit": 100,
+    "max_take_profit": 10000,
     "max_stop_loss": -10,
     "AI": {
       "label": "T",
-      "less_confidence": 0.9,
+      "less_confidence": 0.8,
       "mount": 0.5
     }
   },
