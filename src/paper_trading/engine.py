@@ -2,10 +2,14 @@
 """模拟盘交易引擎：交易日循环 + 单笔交易账本 + 买卖撮合。
 
 规则见 paper_trading.md，要点：
-    - K 日收盘后产生指令，K+1 日开盘价成交；
+    - K 日收盘后产生指令，K+1 日开盘价成交（超时 / 最大止盈 / 卖出标签）；
+    - 最大止损 / 最大回落阶梯改为**当日触发**：K 日收盘后判定命中即以 K 日
+      收盘价成交，不等次日开盘；这两种规则在买入成交当天不触发；
     - 资金无限，不做现金约束；
     - 每笔买入独立成一个 Trade，成本 / 买入日 / 收益分别记录；
-    - 止盈 / 止损 / 超时都只看该笔自己的买入价、买入日与持仓窗口；
+    - 超时 / 最大止盈 / 最大止损 / 最大回落都只看该笔自己的买入价与买入日；
+    - 最大回落为阶梯数组：单日只触发最深的一档，中间档卖出剩余一半，
+      最后一档清仓；已触发的档位不回退；
     - 卖出标签按 FIFO 只作用于该股最早的一笔未平仓交易，按剩余股数减仓；
     - 开盘涨停放弃买入，开盘跌停卖出指令挂起、逐日重试；
     - 交易区间最后一个交易日：未平仓交易按当日收盘价清仓。
@@ -29,10 +33,16 @@ _STAR_PREFIXES = ("688", "689")
 REASON_TIMEOUT = "timeout"
 REASON_MAX_TP = "max_take_profit"
 REASON_MAX_SL = "max_stop_loss"
-REASON_WIN_TP = "win_take_profit"
-REASON_WIN_SL = "win_stop_loss"
+REASON_MAX_DD = "max_drawdown"
 REASON_AI = "ai"
 REASON_EOD = "eod_close"
+
+# 当日触发（收盘后判定命中即按当日收盘价成交）的卖出原因：
+# 最大止损 / 最大回落阶梯；其余原因（超时 / 最大止盈 / 卖出标签）仍次日开盘成交
+SAME_DAY_REASONS = (REASON_MAX_SL, REASON_MAX_DD)
+
+# 最大回落中间档的卖出比例（卖出一半；不足 1 手时全部卖出）
+DRAWDOWN_SELL_RATIO = 0.5
 
 
 def lot_size(code: str) -> int:
@@ -77,6 +87,8 @@ class Trade:
     sold_amount: float = 0.0
     close_date: str = ""
     close_reason: str = ""
+    # 已消费的最大回落档位数（下一个待判定的档位下标），一旦前进不回退
+    dd_stage: int = 0
 
     @property
     def is_open(self) -> bool:
@@ -254,6 +266,16 @@ class Engine:
             reason, shares = self._sell_decision(trade, st, date, allow_ai=allow_ai)
             if reason is None:
                 continue
+            if reason in SAME_DAY_REASONS:
+                # 当日触发：收盘后判定命中即按当日收盘价成交（不等次日开盘）
+                price = st.value(st.close, date)
+                if not _finite(price) or price <= 0:
+                    continue
+                self._fill_sell(Order("sell", trade.src_name, date,
+                                      trade_id=trade.trade_id,
+                                      shares=shares, reason=reason),
+                                st, date, price)
+                continue
             if next_date is None:
                 continue  # 区间末由收盘价清仓处理
             self._pending.append(Order("sell", trade.src_name, date,
@@ -264,6 +286,10 @@ class Engine:
                        allow_ai: bool = True):
         """单笔卖出判定，返回 (原因, 卖出股数)；无触发返回 (None, 0)。
 
+        判定顺序（同日只执行第一条命中的规则）：
+            超时 > 最大止盈 > 最大止损 > 最大回落阶梯 > 卖出标签(AI)。
+        最大止损 / 最大回落阶梯：命中当日以当日收盘价成交，且买入当天不触发
+        （买入成交日为第 1 个交易日，需 idx > buy_idx 才判定这两种规则）。
         allow_ai=False 时忽略卖出标签（该股有更早的未平仓交易，按 FIFO 轮不到它）。
         """
         idx = st.pos[date]
@@ -274,29 +300,66 @@ class Engine:
         s = self.sell_cfg
         held = idx - buy_idx + 1
         pnl = (close - trade.buy_price) / trade.buy_price
+        # 买入当天不触发当日卖出规则（最大止损 / 最大回落）
+        can_same_day = idx > buy_idx
 
         if held >= s["timeout"]:
             return REASON_TIMEOUT, trade.remaining
         if pnl >= s["max_take_profit"] / 100.0:
             return REASON_MAX_TP, trade.remaining
-        if pnl <= s["max_stop_loss"] / 100.0:
+        if can_same_day and pnl <= s["max_stop_loss"] / 100.0:
             return REASON_MAX_SL, trade.remaining
 
-        # 窗口：该笔买入日 ~ date 的最近 window 个交易日（含两端）
-        start = max(buy_idx, idx - s["window"] + 1)
-        highs = [v for v in st.high[start:idx + 1] if _finite(v)]
-        lows = [v for v in st.low[start:idx + 1] if _finite(v)]
-        if highs and lows:
-            wH, wL = max(highs), min(lows)
-            if wL > 0 and (close - wL) / wL >= s["win_take_profit"] / 100.0:
-                return REASON_WIN_TP, trade.remaining
-            if wH > 0 and (close - wH) / wH <= s["win_stop_loss"] / 100.0:
-                return REASON_WIN_SL, trade.remaining
+        if can_same_day:
+            reason, shares = self._drawdown_decision(trade, st, buy_idx, idx, close)
+            if reason is not None:
+                return reason, shares
 
         if allow_ai and self._has_sell_signal(date, trade.src_name):
             lot = lot_size(trade.code)
             return REASON_AI, sell_shares(trade.remaining, lot, s["mount"])
         return None, 0
+
+    def _drawdown_decision(self, trade: Trade, st, buy_idx: int, idx: int,
+                           close: float):
+        """最大回落阶梯判定，返回 (原因, 卖出股数)；无触发返回 (None, 0)。
+
+        - 命中当日即以当日收盘价成交；买入当天（idx <= buy_idx）不触发；
+        - 回落幅度 = (当日收盘价 - 持仓期间最高价) / 买入成交价 x 100（%），
+          买入成交价 = trade.buy_price，持仓期间最高价 = 买入日至今（含当日）
+          share 最高价的最大有限值；
+        - 档位按配置顺序（负数、严格递减）逐级递进，Trade.dd_stage 记录已消费档位，
+          跳过更浅的档位、不回退（价格反弹创新高也不会重置）；
+        - 收盘后每日只判定一次：同日跨越多档时只执行最深的一档；
+        - 命中最后一档清仓，其余档位卖出剩余持仓的一半（不足 1 手则全部卖出）。
+        """
+        levels = self.sell_cfg["max_drawdown"]
+        if not levels or trade.dd_stage >= len(levels) or idx <= buy_idx:
+            return None, 0
+        highs = [v for v in st.high[buy_idx:idx + 1] if _finite(v)]
+        if not highs or not _finite(close) or close <= 0:
+            return None, 0
+        buy_price = trade.buy_price
+        if not _finite(buy_price) or buy_price <= 0:
+            return None, 0
+        # 回落幅度以买入成交价 B 为分母：(C - H) / B x 100（%）
+        drawdown = (close - max(highs)) / buy_price * 100.0
+        hit = None
+        for i in range(trade.dd_stage, len(levels)):
+            if drawdown <= levels[i]:
+                hit = i  # 继续往后找：单日只执行最深的一档
+        if hit is None:
+            return None, 0
+        trade.dd_stage = hit + 1  # 跨过的浅档一并消费，后续不再触发
+        if hit == len(levels) - 1:
+            logging.info("最大回落 %.2f%% 触发最后一档 %s%%，清仓第 %d 笔",
+                         drawdown, levels[hit], trade.trade_id)
+            return REASON_MAX_DD, trade.remaining
+        logging.info("最大回落 %.2f%% 触发第 %d 档 %s%%，减仓第 %d 笔",
+                     drawdown, hit + 1, levels[hit], trade.trade_id)
+        lot = lot_size(trade.code)
+        return REASON_MAX_DD, sell_shares(trade.remaining, lot,
+                                          DRAWDOWN_SELL_RATIO)
 
     def _has_sell_signal(self, date: str, src_name: str) -> bool:
         sig = (self.signals.get(date) or {}).get(src_name)

@@ -127,6 +127,38 @@ def _last_close(market: dict, trade_dates: list[str], src: str) -> float:
     return float("nan")
 
 
+def trade_rows(result, market: dict) -> list[dict]:
+    """把每笔交易摊平成一行（逐笔明细，供收益归因分析）。
+
+    利润口径与 summarize_result 一致：已卖金额 + 剩余股数 x 区间末收盘价 - 成本；
+    持仓天数按交易区间内的交易日计（买入成交日记为第 1 天）。
+    """
+    dates = list(result.trade_dates)
+    pos = {d: i for i, d in enumerate(dates)}
+    rows: list[dict] = []
+    for t in result.trades:
+        profit = t.profit(_last_close(market, dates, t.src_name))
+        cost = t.cost()
+        buy_i = pos.get(t.buy_date, 0)
+        close_i = pos.get(t.close_date, len(dates) - 1) if t.close_date else buy_i
+        rows.append({
+            "trade_id": t.trade_id,
+            "code": t.code,
+            "name": t.name,
+            "buy_date": t.buy_date,
+            "buy_price": round(t.buy_price, 4),
+            "shares": int(t.shares),
+            "cost": round(cost, 2),
+            "close_date": t.close_date or dates[-1] if dates else "",
+            "close_reason": t.close_reason or "open",
+            "hold_days": int(close_i - buy_i + 1),
+            "sold_amount": round(t.sold_amount, 2),
+            "profit": round(profit, 4),
+            "return": round(profit / cost, 6) if cost else 0.0,
+        })
+    return rows
+
+
 def summarize_result(result, market: dict) -> dict:
     """单次回测的收益统计（含峰值资金占用与利润曲线最大回撤）。"""
     trades = list(result.trades)

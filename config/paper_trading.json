@@ -13,12 +13,15 @@
     }
   },
   "sell": {
-    "timeout": 40,
-    "window": 5,
-    "win_take_profit": 10,
-    "win_stop_loss": -8,
-    "max_take_profit": 50,
-    "max_stop_loss": -20,
+    "timeout": 60,
+    "max_drawdown":
+    [
+      -10,
+      -15,
+      -20
+    ],
+    "max_take_profit": 100,
+    "max_stop_loss": -10,
     "AI": {
       "label": "T",
       "less_confidence": 0.9,

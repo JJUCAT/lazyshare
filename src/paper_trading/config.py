@@ -7,16 +7,19 @@
     buy.prohibitions.max_price            信号日收盘价 >= max_price 的股票不买
     buy.prohibitions.ST / new             true 表示禁止（解析后改名为 avoid_st / avoid_new）
     sell.timeout                          单笔持仓最多多少个交易日
-    sell.window                           单笔持仓的滑动窗口大小
-    sell.win_take_profit / win_stop_loss  窗口止盈 / 止损（%，单笔）
-    sell.max_take_profit / max_stop_loss  最大止盈 / 止损（%，单笔买入价基准）
+    sell.max_take_profit / max_stop_loss  最大止盈 / 止损（%，单笔买入价基准，触发清仓）
+    sell.max_drawdown                     最大回落阶梯（%，负数、严格递减的数组）：
+                                          从持仓期间最高价回落每档卖出一半，最后一档清仓
     sell.AI.label / less_confidence       卖出标签 / 最低置信度
-    sell.AI.mount                         卖出仓位占比（按该笔剩余股数）
+    sell.AI.mount                         卖出仓位占比（按该笔剩余股数，不足 1 手清仓）
     record.models / dataset               模型目录 / 切片目录（股票池 + 交易日历）
     record.preprocessed                   预处理目录（逐日连续特征，推理用）
     record.days                           交易区间长度（交易日）
     record.share.path / share.item        原始行情目录（开高低价）/ 导出列
     output                                记录输出根目录
+
+已废弃字段：sell.window / sell.win_take_profit / sell.win_stop_loss（滑动窗口止盈止损
+已由 max_drawdown 阶梯取代）。配置中出现这些字段会直接报错，避免"写了却没生效"。
 
 字段名兼容说明：prohibitions.ST / new 的 true 表示"禁止"，语义与命名相反，
 解析后统一改名为 avoid_st / avoid_new，内部不再使用原始键名。
@@ -38,6 +41,9 @@ LIMIT_TOL = 0.999
 
 # 浮点比较容差（价格 >= max_price 的边界判定）
 PRICE_EPS = 1e-6
+
+# 已废弃的卖出字段（滑动窗口止盈止损 → max_drawdown 阶梯）
+DEPRECATED_SELL_KEYS = ("window", "win_take_profit", "win_stop_loss")
 
 # 列名常量（preprocessed / share）
 DATE_COL = "日期"
@@ -90,6 +96,32 @@ def _bool(value, name: str, default=False) -> bool:
     return bool(value)
 
 
+def _parse_max_drawdown(value) -> list[float]:
+    """解析最大回落阶梯：负数、严格递减（逐级加深）的百分比数组。
+
+    - 缺省 / null / 空数组：关闭阶梯（只剩超时 / 最大止盈止损 / AI 卖出）；
+    - 每个元素必须为负数，且必须比前一项更小（-10, -15, -20）；
+    - 数组最后一个元素即清仓档。
+    """
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"paper_trading.sell.max_drawdown 必须是数组，当前 {value!r}")
+    levels: list[float] = []
+    for i, raw in enumerate(value):
+        level = _num(raw, f"sell.max_drawdown[{i}]")
+        if level >= 0:
+            raise ValueError(
+                f"paper_trading.sell.max_drawdown[{i}] 必须为负数（%），当前 {level}")
+        if levels and level >= levels[-1]:
+            raise ValueError(
+                f"paper_trading.sell.max_drawdown 必须严格递减（逐级加深），"
+                f"当前第 {i} 项 {level} 不小于前一项 {levels[-1]}")
+        levels.append(level)
+    return levels
+
+
 def _path(value, name: str, default: Path | None = None) -> Path:
     """解析路径（支持 ~ 展开），相对路径按项目根目录解析。"""
     if value is None:
@@ -112,8 +144,8 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     返回 dict：
         buy     : {short_selling, label, less_confidence, top,
                    max_price, avoid_st, avoid_new, new_days}
-        sell    : {timeout, window, win_take_profit, win_stop_loss,
-                   max_take_profit, max_stop_loss, label, less_confidence, mount}
+        sell    : {timeout, max_take_profit, max_stop_loss, max_drawdown,
+                   label, less_confidence, mount}
         record  : {models, dataset, preprocessed, days, share_path, share_item}
         output  : Path（记录输出根目录）
     """
@@ -155,18 +187,15 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     timeout = _int(sell_raw.get("timeout"), "sell.timeout", 1)
     if timeout < 1:
         raise ValueError(f"paper_trading.sell.timeout 必须 >= 1，当前 {timeout}")
-    window = _int(sell_raw.get("window"), "sell.window", 1)
-    if window < 1:
-        raise ValueError(f"paper_trading.sell.window 必须 >= 1，当前 {window}")
 
-    win_tp = _num(sell_raw.get("win_take_profit"), "sell.win_take_profit", 100.0)
-    if win_tp <= 0:
-        raise ValueError(
-            f"paper_trading.sell.win_take_profit 必须为正数（%），当前 {win_tp}")
-    win_sl = _num(sell_raw.get("win_stop_loss"), "sell.win_stop_loss", -100.0)
-    if win_sl >= 0:
-        raise ValueError(
-            f"paper_trading.sell.win_stop_loss 必须为负数（%），当前 {win_sl}")
+    # 滑动窗口止盈止损已移除（改为 max_drawdown 阶梯）：旧字段出现即报错，
+    # 避免用户以为配置仍生效却没有任何卖出动作
+    for key in DEPRECATED_SELL_KEYS:
+        if key in sell_raw:
+            raise ValueError(
+                f"paper_trading.sell.{key} 已废弃（滑动窗口止盈止损已移除），"
+                "请改用 paper_trading.sell.max_drawdown（负数、严格递减的数组）")
+
     max_tp = _num(sell_raw.get("max_take_profit"), "sell.max_take_profit", 100.0)
     if max_tp <= 0:
         raise ValueError(
@@ -175,6 +204,8 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     if max_sl >= 0:
         raise ValueError(
             f"paper_trading.sell.max_stop_loss 必须为负数（%），当前 {max_sl}")
+
+    max_drawdown = _parse_max_drawdown(sell_raw.get("max_drawdown"))
 
     sell_ai = sell_raw.get("AI") or {}
     sell_label = str(sell_ai.get("label") or "T").strip()
@@ -220,11 +251,9 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
         },
         "sell": {
             "timeout": timeout,
-            "window": window,
-            "win_take_profit": win_tp,
-            "win_stop_loss": win_sl,
             "max_take_profit": max_tp,
             "max_stop_loss": max_sl,
+            "max_drawdown": max_drawdown,
             "label": sell_label,
             "less_confidence": sell_conf,
             "mount": mount,

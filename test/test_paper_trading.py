@@ -35,9 +35,12 @@ from src.paper_trading.data import (
 from src.paper_trading.engine import (
     REASON_AI,
     REASON_EOD,
+    REASON_MAX_DD,
     REASON_MAX_SL,
+    REASON_MAX_TP,
     REASON_TIMEOUT,
-    REASON_WIN_TP,
+    Engine,
+    Trade,
     lot_size,
     run_engine,
     sell_shares,
@@ -60,9 +63,8 @@ def mk_dates(n: int, start: str = "2025-01-02") -> list[str]:
 
 def mk_cfg(**sell_over) -> dict:
     """最小模拟盘配置（测试用，默认阈值放得很宽，避免误触发）。"""
-    sell = {"timeout": 40, "window": 5, "win_take_profit": 999.0,
-            "win_stop_loss": -999.0, "max_take_profit": 999.0,
-            "max_stop_loss": -999.0, "label": "T", "less_confidence": 0.9,
+    sell = {"timeout": 40, "max_take_profit": 999.0, "max_stop_loss": -999.0,
+            "max_drawdown": [], "label": "T", "less_confidence": 0.9,
             "mount": 0.5}
     sell.update(sell_over)
     return {
@@ -199,20 +201,259 @@ class TestEngineSell(unittest.TestCase):
                          {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
         trade = res.trades[0]
         self.assertEqual(trade.close_reason, REASON_MAX_SL)
-        # D2 收盘 -30% 触发，D3 开盘 7.5 卖出
-        self.assertEqual(trade.close_date, dates[3])
-        self.assertAlmostEqual(trade.sold_amount, 7.5 * 100)
+        # 当日触发：D2 收盘 -30% 命中，即以 D2 收盘价 7.0 卖出（不等 D3 开盘）
+        self.assertEqual(trade.close_date, dates[2])
+        self.assertAlmostEqual(trade.sold_amount, 7.0 * 100)
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual(len(sells), 1)
+        self.assertEqual(sells[0].date, dates[2])
+        self.assertAlmostEqual(sells[0].price, 7.0)
 
-    def test_win_take_profit(self):
+    def test_max_stop_loss_not_on_buy_day(self):
+        # 买入当天（D1 开盘 10、收盘 7 = -30%）不触发；D2 收盘仍 -30% 才触发
         dates = mk_dates(4)
-        st = mk_stock(dates=dates, close=[10.0, 10.0, 12.0, 12.0],
-                      open_=[10.0, 10.0, 12.0, 12.0],
-                      high=[10.0, 10.0, 12.0, 12.0],
-                      low=[10.0, 10.0, 12.0, 12.0])
-        cfg = mk_cfg(win_take_profit=10.0, window=5)
+        st = mk_stock(dates=dates, close=[10.0, 7.0, 7.0, 7.0],
+                      open_=[10.0, 10.0, 7.0, 7.0],
+                      high=[10.0, 10.0, 7.0, 7.0],
+                      low=[10.0, 7.0, 7.0, 7.0])
+        cfg = mk_cfg(max_stop_loss=-20.0)
         res = run_engine({st.src_name: st}, dates, dates,
                          {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
-        self.assertEqual(res.trades[0].close_reason, REASON_WIN_TP)
+        trade = res.trades[0]
+        self.assertEqual(trade.buy_date, dates[1])
+        self.assertEqual(trade.close_reason, REASON_MAX_SL)
+        self.assertEqual(trade.close_date, dates[2])
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([f.date for f in sells], [dates[2]])
+
+    def test_same_day_sell_uses_close_not_open(self):
+        # 触发日开盘 8.0、收盘 6.5：当日触发必须按收盘价 6.5 成交，不能用开盘价
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 10.0, 6.5, 6.5],
+                      open_=[10.0, 10.0, 8.0, 6.5],
+                      high=[10.0, 10.0, 8.0, 6.5],
+                      low=[10.0, 10.0, 6.5, 6.5])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}},
+                         mk_cfg(max_stop_loss=-20.0))
+        trade = res.trades[0]
+        self.assertEqual(trade.close_reason, REASON_MAX_SL)
+        self.assertEqual(trade.close_date, dates[2])
+        self.assertAlmostEqual(trade.sold_amount, 6.5 * 100)
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertAlmostEqual(sells[0].price, 6.5)
+
+    def test_same_day_sell_ignores_open_limit_down(self):
+        # 触发日开盘跌停（OLU=-1）：当日触发的卖出按收盘价成交，不进挂起队列，
+        # 次日不再补卖
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 10.0, 7.0, 7.0],
+                      open_=[10.0, 10.0, 7.0, 7.0],
+                      high=[10.0, 10.0, 7.0, 7.0],
+                      low=[10.0, 10.0, 7.0, 7.0],
+                      olu=[0.0, 0.0, -1.0, -1.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}},
+                         mk_cfg(max_stop_loss=-20.0))
+        trade = res.trades[0]
+        self.assertEqual(trade.close_date, dates[2])
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([(f.date, f.shares) for f in sells], [(dates[2], 100)])
+
+    def test_same_day_sell_on_last_trade_date(self):
+        # 区间最后一个交易日收盘触发：当日收盘价成交，原因仍记 max_stop_loss
+        # （不是区间末清仓 eod_close）
+        dates = mk_dates(3)
+        st = mk_stock(dates=dates, close=[10.0, 10.0, 7.0],
+                      open_=[10.0, 10.0, 8.0],
+                      high=[10.0, 10.0, 8.0],
+                      low=[10.0, 10.0, 7.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}},
+                         mk_cfg(max_stop_loss=-20.0))
+        trade = res.trades[0]
+        self.assertEqual(trade.close_reason, REASON_MAX_SL)
+        self.assertEqual(trade.close_date, dates[2])
+        self.assertAlmostEqual(trade.sold_amount, 7.0 * 100)
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual(len(sells), 1)
+
+    def test_take_profit_still_next_open(self):
+        # 最大止盈不改为当日触发：D2 收盘 +20% 命中，D3 开盘价 12.5 成交
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 10.0, 12.0, 12.5],
+                      open_=[10.0, 10.0, 12.0, 12.5],
+                      high=[10.0, 10.0, 12.0, 12.5],
+                      low=[10.0, 10.0, 12.0, 12.5])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}},
+                         mk_cfg(max_take_profit=10.0))
+        trade = res.trades[0]
+        self.assertEqual(trade.close_reason, REASON_MAX_TP)
+        self.assertEqual(trade.close_date, dates[3])
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([(f.date, f.price) for f in sells], [(dates[3], 12.5)])
+
+    def test_max_drawdown_last_level_clears(self):
+        # 持仓期最高 12，D2 收盘 8：(8-12)/8 = -50%，-10/-20/-30 三档全满足，
+        # 单日只执行最深一档（最后一档）→ 当日收盘价 8.0 清仓，不累计减仓
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 12.0, 8.0, 8.0],
+                      open_=[10.0, 12.0, 8.0, 8.0],
+                      high=[10.0, 12.0, 8.0, 8.0],
+                      low=[10.0, 12.0, 8.0, 8.0])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0, -30.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
+        trade = res.trades[0]
+        self.assertEqual(trade.close_reason, REASON_MAX_DD)
+        self.assertEqual(trade.close_date, dates[2])
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual(len(sells), 1)
+        self.assertAlmostEqual(trade.sold_amount, 8.0 * 100)
+
+    def test_max_drawdown_not_on_buy_day(self):
+        # 买入当天：最高 10、收盘 8.5 → 回落 -17.6% 命中 -10 档，但买入当天不触发；
+        # 次日（D2）收盘仍是 8.5，才当日触发并以 D2 收盘价成交
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 8.5, 8.5, 8.5],
+                      open_=[10.0, 10.0, 8.5, 8.5],
+                      high=[10.0, 10.0, 10.0, 10.0],
+                      low=[10.0, 8.5, 8.5, 8.5])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
+        trade = res.trades[0]
+        self.assertEqual(trade.buy_date, dates[1])
+        self.assertEqual(trade.close_reason, REASON_MAX_DD)
+        self.assertEqual(trade.close_date, dates[2])
+        # 买入当天不判定 → 档位未被消费，次日命中第 1 档后才推进到 1
+        self.assertEqual(trade.dd_stage, 1)
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([(f.date, f.price) for f in sells], [(dates[2], 8.5)])
+
+    def test_same_day_drawdown_partial_then_clear(self):
+        # 多手持仓：中间档当日收盘价卖一半，次日最后一档当日收盘价清仓
+        dates = mk_dates(5)
+        st = mk_stock(src="688001-科创", dates=dates,
+                      close=[10.0, 12.0, 10.5, 9.0, 9.0],
+                      open_=[10.0, 10.0, 10.5, 9.0, 9.0],
+                      high=[10.0, 12.0, 11.0, 10.0, 9.0],
+                      low=[10.0, 10.0, 10.0, 9.0, 9.0])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        engine = Engine({st.src_name: st}, dates, dates, {}, cfg)
+        trade = Trade(1, st.src_name, st.code, st.name, dates[0], 10.0, 400, 400)
+        engine._trades.append(trade)
+
+        # D2 收盘 10.5：(10.5-12)/10.5 = -14.3% → 第 1 档，当日卖一半
+        engine._decide_sells(dates[2], dates[3])
+        self.assertEqual(trade.dd_stage, 1)
+        self.assertEqual(trade.remaining, 200)
+
+        # D3 收盘 9.0：(9-12)/9 = -33.3% → 最后一档，当日清仓剩余
+        engine._decide_sells(dates[3], dates[4])
+        self.assertEqual(trade.dd_stage, 2)
+        self.assertFalse(trade.is_open)
+        self.assertEqual(trade.close_reason, REASON_MAX_DD)
+        sells = [(f.date, f.price, f.shares) for f in engine.result.fills
+                 if f.side == "S"]
+        self.assertEqual(sells, [(dates[2], 10.5, 200), (dates[3], 9.0, 200)])
+
+    def test_max_drawdown_mid_level_clears_single_lot(self):
+        # 一手无法拆半：中间档 -10 触发时直接清仓（与卖出标签规则一致）
+        dates = mk_dates(5)
+        st = mk_stock(dates=dates, close=[10.0, 12.0, 10.5, 10.5, 10.5],
+                      open_=[10.0, 10.0, 12.0, 10.5, 10.5],
+                      high=[10.0, 12.0, 12.0, 10.5, 10.5],
+                      low=[10.0, 10.0, 10.5, 10.5, 10.5])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
+        trade = res.trades[0]
+        # D2 收盘 10.5：(10.5-12)/10.5 = -14.3% → 中间档 → 一手全卖 → 当日收盘价成交
+        self.assertEqual(trade.close_reason, REASON_MAX_DD)
+        self.assertEqual(trade.close_date, dates[2])
+        self.assertEqual(trade.dd_stage, 1)
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([f.shares for f in sells], [100])
+        self.assertAlmostEqual(sells[0].price, 10.5)
+
+    def test_max_drawdown_deepest_level_consumes_shallower(self):
+        # (8-12)/8 = -50% 同时满足 -10 / -20 两档：只执行最深档（清仓），
+        # 且两档一并标记为已消费（dd_stage=2），后续不再重复判定
+        dates = mk_dates(4)
+        st = mk_stock(dates=dates, close=[10.0, 12.0, 8.0, 8.0],
+                      open_=[10.0, 12.0, 8.0, 8.0],
+                      high=[10.0, 12.0, 8.0, 8.0],
+                      low=[10.0, 12.0, 8.0, 8.0])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        res = run_engine({st.src_name: st}, dates, dates,
+                         {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
+        trade = res.trades[0]
+        self.assertEqual(trade.dd_stage, 2)
+        self.assertEqual(trade.close_reason, REASON_MAX_DD)
+        self.assertEqual(trade.close_date, dates[2])
+        sells = [f for f in res.fills if f.side == "S"]
+        self.assertEqual([f.shares for f in sells], [100])
+
+    def test_max_drawdown_partial_when_multiple_lots(self):
+        # 多手持仓（4 手 400 股）时：中间档卖一半，最后一档清仓剩余
+        dates = mk_dates(4)
+        st = mk_stock(src="688001-科创", dates=dates,
+                      close=[10.0, 12.0, 10.5, 9.0],
+                      open_=[10.0, 10.0, 10.5, 9.0],
+                      high=[10.0, 12.0, 11.0, 10.0],
+                      low=[10.0, 10.0, 10.0, 9.0])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        engine = Engine({st.src_name: st}, dates, dates, {}, cfg)
+        trade = Trade(1, st.src_name, st.code, st.name, dates[0], 10.0, 400, 400)
+        # D2 收盘 10.5：(10.5-12)/10.5 = -14.3% → 中间档卖一半（200 股）
+        reason, shares = engine._drawdown_decision(trade, st, 0, 2, 10.5)
+        self.assertEqual(reason, REASON_MAX_DD)
+        self.assertEqual(shares, 200)
+        self.assertEqual(trade.dd_stage, 1)
+        # D3 收盘 9.0：(9-12)/9 = -33.3% → 最后一档 → 剩余全部清仓
+        trade.remaining = 200
+        reason, shares = engine._drawdown_decision(trade, st, 0, 3, 9.0)
+        self.assertEqual(reason, REASON_MAX_DD)
+        self.assertEqual(shares, 200)
+        self.assertEqual(trade.dd_stage, 2)
+
+    def test_max_drawdown_stage_not_repeated_after_rebound(self):
+        # -10 档已消费后，反弹创新高再回落：当日收盘 11.5、买入价 10、持仓最高 13 →
+        # (11.5-13)/10 = -15%，未达 -20 档，不再触发
+        dates = mk_dates(5)
+        st = mk_stock(src="688001-科创", dates=dates,
+                      close=[10.0, 12.0, 13.0, 13.0, 11.5],
+                      open_=[10.0, 10.0, 12.0, 13.0, 13.0],
+                      high=[10.0, 12.0, 13.0, 13.0, 11.5],
+                      low=[10.0, 10.0, 12.0, 13.0, 11.5])
+        cfg = mk_cfg(max_drawdown=[-10.0, -20.0])
+        engine = Engine({st.src_name: st}, dates, dates, {}, cfg)
+        trade = Trade(1, st.src_name, st.code, st.name, dates[0], 10.0, 400, 200)
+        trade.dd_stage = 1
+        reason, shares = engine._drawdown_decision(trade, st, 0, 4, 11.5)
+        self.assertIsNone(reason)
+        self.assertEqual(shares, 0)
+        self.assertEqual(trade.dd_stage, 1)
+
+    def test_drawdown_uses_buy_price_denominator(self):
+        # 分母为买入成交价 B：买入 10，持仓期最高 13，当日收盘 11.5 →
+        # (11.5-13)/10 = -15%（收盘价口径 -13.0% 不会命中 -15 档）
+        dates = mk_dates(3)
+        st = mk_stock(src="688001-科创", dates=dates,
+                      close=[10.0, 13.0, 11.5],
+                      open_=[10.0, 10.0, 13.0],
+                      high=[10.0, 13.0, 11.5],
+                      low=[10.0, 10.0, 11.5])
+        cfg = mk_cfg(max_drawdown=[-12.0, -15.0])
+        engine = Engine({st.src_name: st}, dates, dates, {}, cfg)
+        trade = Trade(1, st.src_name, st.code, st.name, dates[0], 10.0, 400, 400)
+        reason, shares = engine._drawdown_decision(trade, st, 0, 2, 11.5)
+        self.assertEqual(reason, REASON_MAX_DD)
+        # -15% 同时命中 -12 / -15 两档：单日只执行最深一档（最后一档，清仓）
+        self.assertEqual(shares, 400)
+        self.assertEqual(trade.dd_stage, 2)
 
     def test_timeout_uses_hold_days(self):
         dates = mk_dates(4)
@@ -246,13 +487,13 @@ class TestEngineSell(unittest.TestCase):
                       high=[10.0, 10.0, 12.0, 12.0, 12.0],
                       low=[10.0, 10.0, 12.0, 12.0, 12.0],
                       olu=[0.0, 0.0, 0.0, -1.0, 0.0])
-        cfg = mk_cfg(win_take_profit=10.0)
+        cfg = mk_cfg(max_take_profit=10.0)
         res = run_engine({st.src_name: st}, dates, dates,
                          {dates[0]: {st.src_name: ("B", 0.95)}}, cfg)
         trade = res.trades[0]
-        # D2 触发止盈 → D3 跌停无法卖出 → D4 开盘成交
+        # D2 触发最大止盈 → D3 跌停无法卖出 → D4 开盘成交
         self.assertEqual(trade.close_date, dates[4])
-        self.assertEqual(trade.close_reason, REASON_WIN_TP)
+        self.assertEqual(trade.close_reason, REASON_MAX_TP)
 
     def test_eod_close_uses_last_close(self):
         dates = mk_dates(3)
@@ -307,9 +548,8 @@ class TestConfig(unittest.TestCase):
             "buy": {"short_selling": False,
                     "AI": {"label": "B", "less_confidence": 0.9, "top": 3},
                     "prohibitions": {"max_price": 100, "ST": True, "new": True}},
-            "sell": {"timeout": 40, "window": 5, "win_take_profit": 10,
-                     "win_stop_loss": -8, "max_take_profit": 50,
-                     "max_stop_loss": -20,
+            "sell": {"timeout": 40, "max_drawdown": [-10, -20],
+                     "max_take_profit": 50, "max_stop_loss": -20,
                      "AI": {"label": "T", "less_confidence": 0.9, "mount": 0.5}},
             "record": {"models": "m", "dataset": "d", "preprocessed": "p",
                        "days": 90,
@@ -327,6 +567,8 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(cfg["buy"]["avoid_new"])
         self.assertEqual(cfg["buy"]["new_days"], 60)
         self.assertEqual(cfg["sell"]["mount"], 0.5)
+        self.assertEqual(cfg["sell"]["max_drawdown"], [-10.0, -20.0])
+        self.assertNotIn("window", cfg["sell"])
         self.assertEqual(cfg["record"]["days"], 90)
         self.assertEqual(cfg["record"]["share_item"], ["日期", "收盘价"])
 
@@ -346,11 +588,44 @@ class TestConfig(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_paper_config(path, check_paths=False)
 
+    def test_deprecated_window_fields_rejected(self):
+        for key in ("window", "win_take_profit", "win_stop_loss"):
+            payload = self._base()
+            payload["sell"][key] = -8
+            with tempfile.TemporaryDirectory() as td:
+                path = self._write(Path(td), payload)
+                with self.assertRaises(ValueError):
+                    load_paper_config(path, check_paths=False)
+
+    def test_max_drawdown_must_be_negative(self):
+        payload = self._base()
+        payload["sell"]["max_drawdown"] = [10, -20]
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write(Path(td), payload)
+            with self.assertRaises(ValueError):
+                load_paper_config(path, check_paths=False)
+
+    def test_max_drawdown_must_be_strictly_decreasing(self):
+        payload = self._base()
+        payload["sell"]["max_drawdown"] = [-10, -10]
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write(Path(td), payload)
+            with self.assertRaises(ValueError):
+                load_paper_config(path, check_paths=False)
+
+    def test_max_drawdown_empty_disables_ladder(self):
+        payload = self._base()
+        payload["sell"]["max_drawdown"] = []
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write(Path(td), payload)
+            cfg = load_paper_config(path, check_paths=False)
+        self.assertEqual(cfg["sell"]["max_drawdown"], [])
+
     def test_repo_config_loads(self):
         cfg = load_paper_config(PROJECT_ROOT / "config" / "paper_trading.json",
                                 check_paths=False)
         self.assertIn("preprocessed", cfg["record"])
-        self.assertGreater(cfg["sell"]["window"], 0)
+        self.assertEqual(cfg["sell"]["max_drawdown"], [-10.0, -15.0, -20.0])
 
 
 class TestData(unittest.TestCase):

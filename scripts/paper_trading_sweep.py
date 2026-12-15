@@ -44,7 +44,11 @@ from src.paper_trading.infer import (  # noqa: E402
     load_manifest,
     resolve_params,
 )
-from src.paper_trading.runner import run_once, summarize_result  # noqa: E402
+from src.paper_trading.runner import (  # noqa: E402
+    run_once,
+    summarize_result,
+    trade_rows,
+)
 from src.train.data import DEFAULT_CONFIG as TRAIN_CONFIG  # noqa: E402
 
 
@@ -53,7 +57,7 @@ def _mean(values: list[float]) -> float:
 
 
 def _run_task(task: dict) -> dict:
-    """子进程：按 seed 跑一个区间并返回统计（各自加载模型，互不影响）。"""
+    """子进程：按 seed 跑一个区间并返回统计 + 逐笔明细（各自加载模型，互不影响）。"""
     logging.getLogger().setLevel(logging.INFO)  # 保留装载 / 推理进度，便于排查耗时
     # 必须先设置线程数：多进程并行时每进程 1 线程，单进程时用多线程
     os.environ["PAPER_TORCH_THREADS"] = str(int(task.get("threads", 1)))
@@ -65,6 +69,7 @@ def _run_task(task: dict) -> dict:
                    task["seed"], limit=task["limit"])
     stats = summarize_result(run["result"], run["market"])
     stats["seed"] = task["seed"]
+    stats["_trade_rows"] = trade_rows(run["result"], run["market"])
     return stats
 
 
@@ -90,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="每个进程的 torch 线程数（默认 0=自动：单进程 8，多进程 1）")
     parser.add_argument("--out", type=Path, default=None,
                         help="明细 csv 输出路径（默认 test_output/paper_trading_sweep-<时间>.csv）")
+    parser.add_argument("--trades-out", type=Path, default=None,
+                        help="逐笔交易明细 csv（默认 test_output/paper_trading_trades-<时间>.csv）")
     parser.add_argument("-v", "--verbose", action="store_true", help="调试日志")
     args = parser.parse_args(argv)
 
@@ -125,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                  len(pool), len(calendar), args.seeds, days)
 
     rows: list[dict] = []
+    trade_details: list[dict] = []
     seeds = list(range(args.start_seed, args.start_seed + args.seeds))
     workers = max(1, int(args.workers))
     auto_threads = min(8, os.cpu_count() or 4) if workers == 1 else 1
@@ -149,11 +157,21 @@ def main(argv: list[str] | None = None) -> int:
         "limit": args.limit,
         "threads": threads,
     }
+    def _collect(stats: dict) -> None:
+        """收集统计：逐笔明细带区间标识后单独存放，避免污染区间级 DataFrame。"""
+        details = stats.pop("_trade_rows", [])
+        for row in details:
+            trade_details.append({"seed": stats["seed"],
+                                  "start": stats["start"],
+                                  "end": stats["end"],
+                                  **row})
+        rows.append(stats)
+
     if workers == 1:
         for i, seed in enumerate(seeds, 1):
             logging.info("==== 区间 %d/%d（seed=%d，单进程） ====", i, len(seeds), seed)
             stats = _run_task({**base_task, "seed": seed})
-            rows.append(stats)
+            _collect(stats)
             _report(i, stats)
     else:
         logging.info("并行进程数: %d（每进程单线程推理）", workers)
@@ -164,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             done = 0
             for fut in as_completed(futures):
                 stats = fut.result()
-                rows.append(stats)
+                _collect(stats)
                 done += 1
                 _report(done, stats)
 
@@ -205,6 +223,36 @@ def main(argv: list[str] | None = None) -> int:
     print("\n==== 汇总 ====")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     print(f"\n明细已保存: {out}")
+
+    if trade_details:
+        tdf = pd.DataFrame(trade_details)
+        tout = args.trades_out or (PROJECT_ROOT / "test_output"
+                                   / f"paper_trading_trades-{datetime.now():%Y%m%d_%H%M%S}.csv")
+        tout.parent.mkdir(parents=True, exist_ok=True)
+        tdf.to_csv(tout, index=False, encoding="utf-8-sig")
+
+        by_reason = (tdf.groupby("close_reason")
+                     .agg(笔数=("profit", "size"),
+                          利润合计=("profit", "sum"),
+                          平均收益率=("return", "mean"),
+                          胜率=("profit", lambda s: float((s > 0).mean())),
+                          平均持仓天数=("hold_days", "mean"))
+                     .sort_values("笔数", ascending=False).round(4))
+        trade_summary = {
+            "逐笔数": int(len(tdf)),
+            "逐笔平均收益率_%": round(float(tdf["return"].mean()) * 100, 3),
+            "逐笔收益率中位数_%": round(float(tdf["return"].median()) * 100, 3),
+            "逐笔胜率_%": round(float((tdf["profit"] > 0).mean()) * 100, 2),
+            "逐笔平均持仓天数": round(float(tdf["hold_days"].mean()), 2),
+            "逐笔利润合计_元": round(float(tdf["profit"].sum()), 2),
+            "最大单笔盈利_元": round(float(tdf["profit"].max()), 2),
+            "最大单笔亏损_元": round(float(tdf["profit"].min()), 2),
+        }
+        print("\n==== 逐笔汇总 ====")
+        print(json.dumps(trade_summary, ensure_ascii=False, indent=2))
+        print("\n==== 按卖出原因 ====")
+        print(by_reason.to_string())
+        print(f"\n逐笔明细已保存: {tout}")
     return 0
 
 
