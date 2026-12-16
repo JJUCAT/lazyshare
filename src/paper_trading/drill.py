@@ -11,6 +11,10 @@
       开盘跌停 / 无行情时挂起，逐日重试；
     * 最大止损 / 最大回落阶梯在 K 日收盘判定并以 K 日收盘价当日成交，
       买入当天不触发；最大回落档位写入 sell_reason（如 max_drawdown:-15）；
+    * 配置 buy.cash_pooling 后做现金约束：K 日收盘按「现金余额 + 在途卖单
+      预估回款」估算可用现金；不足时按 sell.weed_out.hold_days 淘汰亏损最大的
+      持仓（K 日收盘价估算回款、K+1 日开盘卖出）腾现金，仍不足则放弃该笔买入
+      （隔日不买入）；K+1 日开盘按实际开盘价与实际现金复核买入；
 - 同一交易日重复执行幂等跳过（按 state.last_date 判断）。
 """
 from __future__ import annotations
@@ -37,6 +41,7 @@ from src.paper_trading.engine import (
     REASON_MAX_SL,
     REASON_MAX_TP,
     REASON_TIMEOUT,
+    REASON_WEED_OUT,
     buy_shares,
     lot_size,
     sell_shares,
@@ -323,6 +328,111 @@ def _update_snapshot(row: dict, high=None, hold_days=None) -> None:
         row["hold_days"] = str(int(hold_days))
 
 
+def _cash_balance(ledger: PaperLedger, cash_pooling) -> float | None:
+    """现金余额 = cash_pooling - 累计买入金额 + 累计卖出回款。"""
+    if cash_pooling is None:
+        return None
+    cash = float(cash_pooling)
+    for rows in _ledger_groups(ledger).values():
+        buy_row = next((r for r in rows if r["buy_date"] != INHERIT), None)
+        if buy_row is None:
+            continue
+        buy_price = _to_float(buy_row["buy_price"])
+        buy_shares_count = _to_int(buy_row["buy_shares"])
+        if buy_price is not None and buy_shares_count is not None:
+            cash -= buy_price * buy_shares_count
+        for row in rows:
+            if not row["sell_date"]:
+                continue
+            sell_price = _to_float(row["sell_price"])
+            sell_shares_count = _to_int(row["sell_shares"])
+            if sell_price is not None and sell_shares_count is not None:
+                cash += sell_price * sell_shares_count
+    return cash
+
+
+def _pending_sell_proceeds(orders: list[dict], market: dict,
+                           date: str) -> float:
+    """K 日收盘价估算在途卖单的预计回款。"""
+    total = 0.0
+    for order in orders:
+        src = _text(order.get("src_name"))
+        shares = _to_int(order.get("shares")) or 0
+        st = market.get(src)
+        if st is None or shares <= 0 or not st.has(date):
+            continue
+        close = st.value(st.close, date)
+        if _finite(close) and close > 0:
+            total += close * shares
+    return total
+
+
+def _weed_out_plan(ledger: PaperLedger, levels: list[float],
+                   code_to_src: dict[str, str], market: dict,
+                   calendar_pos: dict[str, int], date: str,
+                   available: float, need: float,
+                   pending_sell_ids: set[str], weed_days: int | None):
+    """资金不足时按 K 日收盘价淘汰亏损最大且持有达标的持仓。
+
+    - 候选：未平仓、未挂卖单、hold_days >= weed_days 且浮亏（收盘价 < 买入价）；
+    - 排序：浮亏比例从大到小（pnl 升序），不够再卖下一笔；
+    - 仅当估算回款足以覆盖 need 时才提交淘汰卖单，仍不足则整批放弃（不卖出）。
+    返回 (估算可用现金, 新增 pending 卖单列表)。
+    """
+    if not weed_days:
+        return available, []
+    pool: list[tuple[float, float, dict]] = []
+    for trade in _collect_open_trades(ledger, levels, code_to_src, market):
+        tid = _text(trade["trade_id"])
+        if tid in pending_sell_ids or trade["remaining"] <= 0:
+            continue
+        st = market.get(trade["src_name"])
+        if st is None or not st.has(date):
+            continue
+        close = st.value(st.close, date)
+        buy_price = trade["buy_price"]
+        if (not _finite(close) or close <= 0
+                or not _finite(buy_price) or buy_price <= 0):
+            continue
+        held = trade.get("hold_days")
+        if held is None:
+            held = _hold_days(st, trade["buy_date"], date, calendar_pos)
+        if held is None or held < weed_days:
+            continue
+        pnl = (close - buy_price) / buy_price
+        if pnl >= 0:
+            continue
+        pool.append((pnl, close, trade))
+    pool.sort(key=lambda item: item[0])
+    plans: list[tuple[float, float, dict]] = []
+    planned = float(available)
+    for pnl, close, trade in pool:
+        if planned + PRICE_EPS >= need:
+            break
+        shares = int(trade["remaining"])
+        if shares <= 0:
+            continue
+        plans.append((pnl, close, trade))
+        planned += close * shares
+    if planned + PRICE_EPS < need:
+        return available, []
+    orders: list[dict] = []
+    for pnl, close, trade in plans:
+        shares = int(trade["remaining"])
+        orders.append({
+            "trade_id": _text(trade["trade_id"]),
+            "src_name": trade["src_name"],
+            "code": trade["code"],
+            "decision_date": date,
+            "shares": shares,
+            "reason": REASON_WEED_OUT,
+            "conf": None,
+        })
+        logging.info("[drill] 资金不足淘汰 %s 第 %s 笔（浮亏 %.2f%%，%d 股）",
+                     date, trade["trade_id"], pnl * 100.0, shares)
+    return planned, orders
+
+
 def _is_new_stock(st, date: str, market_earliest: str,
                   new_days: int) -> bool:
     abs_i = st.abs_index(date)
@@ -390,6 +500,24 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
     levels = [float(v) for v in (cfg.get("sell") or {}).get("max_drawdown") or []]
     sell_cfg = cfg.get("sell") or {}
     buy_cfg = cfg.get("buy") or {}
+    cash_pooling = buy_cfg.get("cash_pooling")
+    if cash_pooling is not None:
+        try:
+            cash_pooling = float(cash_pooling)
+        except (TypeError, ValueError):
+            cash_pooling = None
+        else:
+            if not math.isfinite(cash_pooling) or cash_pooling <= 0:
+                cash_pooling = None
+    weed_cfg = sell_cfg.get("weed_out") or {}
+    weed_days = None
+    if isinstance(weed_cfg, dict) and weed_cfg.get("hold_days") is not None:
+        try:
+            weed_days = int(weed_cfg.get("hold_days"))
+        except (TypeError, ValueError):
+            weed_days = None
+        if weed_days is not None and weed_days < 1:
+            weed_days = None
 
     code_to_src = _code_to_src_map(record.get("preprocessed", ""))
     pred_records: dict[str, list[dict]] = {
@@ -505,7 +633,7 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
                          _text(order.get("reason")))
         pending_sells = still_pending_sells
 
-        # 2) 执行上一交易日挂起的买入（K+1 开盘，涨停 / 无行情放弃）
+        # 2) 执行上一交易日挂起的买入（K+1 开盘，涨停 / 无行情 / 现金不足放弃）
         for order in pending_buys:
             src = _text(order.get("src_name"))
             st = market.get(src)
@@ -522,6 +650,14 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
                 continue
             lot = lot_size(st.code)
             shares = buy_shares(price, lot, buy_cfg.get("budget"))
+            if cash_pooling is not None:
+                cash = _cash_balance(ledger, cash_pooling)
+                cost = price * shares
+                if cash is None or cost > cash + PRICE_EPS:
+                    logging.info(
+                        "[drill] %s %s 现金不足，放弃买入（需 %.2f，可用 %.2f）",
+                        date, src, cost, cash if cash is not None else 0.0)
+                    continue
             name = st.name or _text(order.get("name"))
             conf = _to_float(order.get("conf"))
             tid = ledger.add_buy(
@@ -680,13 +816,45 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
                            _text(row.get("code")) or st.code,
                            _text(row.get("name")) or st.name))
         scored.sort(key=lambda item: (-item[0], item[1]))
-        new_pending_buys = [{
-            "src_name": src,
-            "code": normalize_code(code),
-            "name": name,
-            "decision_date": date,
-            "conf": conf,
-        } for conf, src, code, name in scored[:top]]
+        new_pending_buys: list[dict] = []
+        available: float | None = None
+        pending_sell_ids = {_text(o.get("trade_id"))
+                            for o in pending_sells + new_pending_sells
+                            if _text(o.get("trade_id"))}
+        if cash_pooling is not None:
+            available = (_cash_balance(ledger, cash_pooling) or 0.0) \
+                + _pending_sell_proceeds(pending_sells + new_pending_sells,
+                                         market, date)
+        for conf, src, code, name in scored[:top]:
+            st = market.get(src)
+            if available is not None and st is not None and st.has(date):
+                close = st.value(st.close, date)
+                if _finite(close) and close > 0:
+                    est_shares = buy_shares(close, lot_size(st.code),
+                                            buy_cfg.get("budget"))
+                    est_cost = close * est_shares
+                    if available + PRICE_EPS < est_cost:
+                        available, weed_orders = _weed_out_plan(
+                            ledger, levels, code_to_src, market, calendar_pos,
+                            date, available, est_cost, pending_sell_ids,
+                            weed_days)
+                        for weed_order in weed_orders:
+                            pending_sell_ids.add(
+                                _text(weed_order.get("trade_id")))
+                            new_pending_sells.append(weed_order)
+                    if available + PRICE_EPS < est_cost:
+                        logging.info(
+                            "[drill] %s %s 资金不足且无可淘汰持仓，放弃买入",
+                            date, src)
+                        continue
+                    available -= est_cost
+            new_pending_buys.append({
+                "src_name": src,
+                "code": normalize_code(code),
+                "name": name,
+                "decision_date": date,
+                "conf": conf,
+            })
         for order in new_pending_buys:
             logging.info("[drill] 挂起买入 %s %s（conf=%.4f）",
                          date, order["src_name"], order["conf"])

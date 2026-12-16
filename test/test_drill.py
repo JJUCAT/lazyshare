@@ -336,6 +336,87 @@ class TestDrillAiSellAndFilter(unittest.TestCase):
             self.assertEqual(len(PaperLedger(drill, "模型D").all_rows()), 0)
 
 
+class TestDrillCashPooling(unittest.TestCase):
+    def test_weed_out_funds_next_open_buy(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            dates = [d.strftime("%Y-%m-%d")
+                     for d in pd.bdate_range("2025-01-02", periods=14)]
+            a_close = [10.0, 10.0, 9.95, 9.9, 9.85, 9.8, 9.75, 9.7, 9.65,
+                       9.6, 9.5, 9.5, 9.5, 9.5]
+            write_stock(
+                tmp, "000001-甲", "000001", "甲", dates,
+                open_=a_close,
+                high=[round(v + 0.05, 4) for v in a_close],
+                low=[round(v - 0.05, 4) for v in a_close],
+                close=a_close)
+            b_prices = [9.5] * 14
+            write_stock(
+                tmp, "000002-乙", "000002", "乙", dates,
+                open_=b_prices,
+                high=[9.55] * 14,
+                low=[9.45] * 14,
+                close=b_prices)
+            cfg = mk_cfg(tmp)
+            cfg["buy"]["cash_pooling"] = 2500.0
+            cfg["buy"]["budget"] = 2000.0
+            cfg["sell"]["weed_out"] = {"hold_days": 10}
+            drill = tmp / "drill"
+
+            def run_day(index: int):
+                rows = [("000001-甲", "000001", "甲", "N", 0.5)]
+                if index == 0:
+                    rows = [("000001-甲", "000001", "甲", "B", 0.95)]
+                elif index == 4:
+                    rows = [("000002-乙", "000002", "乙", "B", 0.96)]
+                elif index == 10:
+                    rows = [("000002-乙", "000002", "乙", "B", 0.97)]
+                return run_drill(
+                    cfg, {dates[index]: mk_pred(dates[index], rows)},
+                    calendar=dates, model_name="模型D", drill_dir=drill)
+
+            # D1 挂单，D2 开盘买入甲（2000 元，剩现金 500）
+            self.assertEqual(run_day(0)["pending_buys"], 1)
+            self.assertEqual(run_day(1)["buys"], 1)
+            # D5（持有第 4 天）信号不够 hold_days=10：资金不足也不淘汰，隔日不买
+            r5 = run_day(4)
+            self.assertEqual(r5["buys"], 0)
+            self.assertEqual(r5["pending_buys"], 0)
+            self.assertEqual(r5["pending_sells"], 0)
+            # D3/D4/D6~D10 继续推进快照
+            for index in (2, 3, 5, 6, 7, 8, 9):
+                run_day(index)
+            # D11（持有第 10 天）浮亏 5%：淘汰甲腾现金，挂次日开盘卖甲买乙
+            r11 = run_day(10)
+            self.assertEqual(r11["pending_sells"], 1)
+            self.assertEqual(r11["pending_buys"], 1)
+            state = json.loads(drill_state_path(drill, "模型D").read_text(
+                encoding="utf-8"))
+            self.assertEqual(state["pending_sells"][0]["reason"], "weed_out")
+            self.assertEqual(state["pending_buys"][0]["src_name"],
+                             "000002-乙")
+            # D12 开盘：先卖甲（weed_out）再买乙
+            r12 = run_day(11)
+            self.assertEqual(r12["sells"], 1)
+            self.assertEqual(r12["buys"], 1)
+            frame = PaperLedger(drill, "模型D").to_frame()
+            rows = frame.to_dict("records")
+            sell_rows = [row for row in rows if row["sell_reason"] == "weed_out"]
+            self.assertEqual(len(sell_rows), 1)
+            self.assertEqual(sell_rows[0]["code"], "000001.SZ")
+            self.assertEqual(sell_rows[0]["sell_date"], dates[11])
+            self.assertEqual(sell_rows[0]["sell_price"], "9.5")
+            self.assertEqual(sell_rows[0]["sell_shares"], "200")
+            self.assertEqual(sell_rows[0]["remain_shares"], "0")
+            buy_b = [row for row in rows
+                     if row["code"] == "000002.SZ" and row["buy_date"] != "-"]
+            self.assertEqual(len(buy_b), 1)
+            self.assertEqual(buy_b[0]["buy_date"], dates[11])
+            self.assertEqual(buy_b[0]["buy_price"], "9.5")
+            self.assertEqual(buy_b[0]["buy_shares"], "200")
+            self.assertEqual(validate_records(frame), [])
+
+
 class TestPredictionFileLoading(unittest.TestCase):
     def test_load_predictions_by_date_and_state_path(self):
         with tempfile.TemporaryDirectory() as td:

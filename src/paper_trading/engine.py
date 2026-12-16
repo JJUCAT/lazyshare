@@ -5,7 +5,9 @@
     - K 日收盘后产生指令，K+1 日开盘价成交（超时 / 最大止盈 / 卖出标签）；
     - 最大止损 / 最大回落阶梯改为**当日触发**：K 日收盘后判定命中即以 K 日
       收盘价成交，不等次日开盘；这两种规则在买入成交当天不触发；
-    - 资金无限，不做现金约束；
+    - buy.cash_pooling 缺省时资金无限；配置后按 K 日收盘估算可用现金
+      （现金余额 + 在途卖单预估回款），现金不足时按 sell.weed_out 淘汰
+      亏损最大且持有达标的持仓腾现金，仍不足则放弃该笔买入（隔日不买入）；
     - 每笔买入独立成一个 Trade，成本 / 买入日 / 收益分别记录；
     - 超时 / 最大止盈 / 最大止损 / 最大回落都只看该笔自己的买入价与买入日；
     - 最大回落为阶梯数组：单日只触发最深的一档，中间档卖出剩余一半，
@@ -36,6 +38,7 @@ REASON_MAX_SL = "max_stop_loss"
 REASON_MAX_DD = "max_drawdown"
 REASON_AI = "ai"
 REASON_EOD = "eod_close"
+REASON_WEED_OUT = "weed_out"
 
 # 当日触发（收盘后判定命中即按当日收盘价成交）的卖出原因：
 # 最大止损 / 最大回落阶梯；其余原因（超时 / 最大止盈 / 卖出标签）仍次日开盘成交
@@ -194,6 +197,28 @@ class Engine:
         self._next_id = 0
         self._market_earliest = min(
             (st.first_date for st in market.values() if st.dates), default="")
+        # 总资金池（元）：None 表示资金无限，不做现金约束
+        self._cash: float | None = None
+        cash_raw = self.buy_cfg.get("cash_pooling")
+        if cash_raw is not None:
+            try:
+                cash_value = float(cash_raw)
+            except (TypeError, ValueError):
+                cash_value = float("nan")
+            if math.isfinite(cash_value) and cash_value > 0:
+                self._cash = cash_value
+        # 资金不足淘汰：满足 hold_days 的亏损持仓按浮亏从大到小卖出腾现金
+        self._weed_out_days: int | None = None
+        weed_cfg = self.sell_cfg.get("weed_out") or {}
+        hold_raw = (weed_cfg.get("hold_days")
+                    if isinstance(weed_cfg, dict) else None)
+        if hold_raw is not None:
+            try:
+                hold_days = int(hold_raw)
+            except (TypeError, ValueError):
+                hold_days = 0
+            if hold_days >= 1:
+                self._weed_out_days = hold_days
 
     # ------------------------------------------------------------------
     # 主循环
@@ -215,6 +240,8 @@ class Engine:
         if not self._pending:
             return
         pending, self._pending = self._pending, []
+        # 先卖后买：卖出回款当日可用于买入（与 drill / A 股口径一致）
+        pending.sort(key=lambda o: 0 if o.kind == "sell" else 1)
         for order in pending:
             st = self.market.get(order.src_name)
             if st is None or not st.has(date):
@@ -246,6 +273,13 @@ class Engine:
     def _open_trade(self, order: Order, st, date: str, price: float) -> None:
         lot = lot_size(st.code)
         shares = buy_shares(price, lot, self.buy_cfg.get("budget"))
+        cost = price * shares
+        if self._cash is not None:
+            if cost > self._cash + PRICE_EPS:
+                logging.info("资金不足，放弃买入 %s %s（需 %.2f，可用 %.2f）",
+                             date, st.src_name, cost, self._cash)
+                return
+            self._cash -= cost
         self._next_id += 1
         trade = Trade(self._next_id, st.src_name, st.code, st.name, date,
                       price, shares, shares)
@@ -264,6 +298,8 @@ class Engine:
         shares = min(int(order.shares), trade.remaining)
         if shares <= 0:
             return
+        if self._cash is not None:
+            self._cash += price * shares
         trade.sold_amount += price * shares
         trade.remaining -= shares
         if trade.remaining <= 0:
@@ -425,8 +461,97 @@ class Engine:
 
     def _decide_buys(self, date: str) -> None:
         candidates = self._buy_candidates(date)
+        if self._cash is None:
+            for src_name, conf in candidates:
+                self._pending.append(Order("buy", src_name, date, conf=conf))
+            return
+        available = self._available_cash(date)
+        pending_sells = {o.trade_id for o in self._pending if o.kind == "sell"}
         for src_name, conf in candidates:
+            st = self.market.get(src_name)
+            if st is None:
+                continue
+            close = st.value(st.close, date)
+            if not _finite(close) or close <= 0:
+                continue
+            shares = buy_shares(close, lot_size(st.code),
+                                self.buy_cfg.get("budget"))
+            est_cost = close * shares
+            if available + PRICE_EPS < est_cost:
+                available, orders = self._weed_out_plan(
+                    date, available, est_cost, pending_sells)
+                for order in orders:
+                    pending_sells.add(order.trade_id)
+                    self._pending.append(order)
+            if available + PRICE_EPS < est_cost:
+                logging.info("资金不足且无可淘汰持仓，放弃买入 %s %s",
+                             date, src_name)
+                continue
             self._pending.append(Order("buy", src_name, date, conf=conf))
+            available -= est_cost
+
+    def _available_cash(self, date: str) -> float:
+        """K 日收盘时估算可用现金 = 现金余额 + 在途卖单按 K 日收盘价预估回款。"""
+        available = float(self._cash or 0.0)
+        for order in self._pending:
+            if order.kind != "sell":
+                continue
+            st = self.market.get(order.src_name)
+            if st is None:
+                continue
+            close = st.value(st.close, date)
+            if _finite(close) and close > 0:
+                available += close * int(order.shares)
+        return available
+
+    def _weed_out_plan(self, date: str, available: float, need: float,
+                       pending_sells: set[int]):
+        """资金不足时按 K 日收盘价淘汰亏损最大且持有达标的持仓。
+
+        返回 (估算可用现金, 新增卖单列表)；仅当腾出的现金足够覆盖 need 时才提交
+        淘汰卖单（仍不足则整批放弃，不卖出）。
+        """
+        days = self._weed_out_days
+        if days is None:
+            return available, []
+        pool = []
+        for trade in self._trades:
+            if not trade.is_open or trade.trade_id in pending_sells:
+                continue
+            st = self.market.get(trade.src_name)
+            if st is None or not st.has(date) or not st.has(trade.buy_date):
+                continue
+            close = st.value(st.close, date)
+            if not _finite(close) or close <= 0:
+                continue
+            held = st.pos[date] - st.pos[trade.buy_date] + 1
+            if held < days:
+                continue
+            pnl = (close - trade.buy_price) / trade.buy_price
+            if pnl >= 0:
+                continue
+            pool.append((pnl, trade, close))
+        pool.sort(key=lambda item: item[0])
+        plans: list[tuple[Trade, float, int]] = []
+        planned = float(available)
+        for pnl, trade, close in pool:
+            if planned + PRICE_EPS >= need:
+                break
+            shares = trade.remaining
+            if shares <= 0:
+                continue
+            plans.append((trade, pnl, shares))
+            planned += close * shares
+        if planned + PRICE_EPS < need:
+            return available, []
+        orders: list[Order] = []
+        for trade, pnl, shares in plans:
+            orders.append(Order("sell", trade.src_name, date,
+                                trade_id=trade.trade_id, shares=shares,
+                                reason=REASON_WEED_OUT))
+            logging.info("资金不足淘汰 %s 第 %d 笔（浮亏 %.2f%%，%d 股）",
+                         date, trade.trade_id, pnl * 100.0, shares)
+        return planned, orders
 
     def _buy_candidates(self, date: str) -> list[tuple[str, float]]:
         """当天全市场买入标签信号，过滤后按置信度降序取前 top。"""
@@ -508,6 +633,8 @@ class Engine:
                 price = trade.buy_price
             shares = trade.remaining
             trade.sold_amount += price * shares
+            if self._cash is not None:
+                self._cash += price * shares
             trade.remaining = 0
             trade.close_date = last
             trade.close_reason = REASON_EOD

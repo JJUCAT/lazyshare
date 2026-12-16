@@ -39,6 +39,7 @@ from src.paper_trading.engine import (
     REASON_MAX_SL,
     REASON_MAX_TP,
     REASON_TIMEOUT,
+    REASON_WEED_OUT,
     Engine,
     Trade,
     lot_size,
@@ -517,6 +518,61 @@ class TestEngineSell(unittest.TestCase):
         self.assertEqual(res.daily_holdings[last].get(st.src_name, 0), 0)
 
 
+class TestEngineCashConstraint(unittest.TestCase):
+    def _cfg(self, cash: float) -> dict:
+        cfg = mk_cfg()
+        cfg["buy"]["budget"] = 2000.0
+        cfg["buy"]["cash_pooling"] = cash
+        cfg["sell"]["weed_out"] = {"hold_days": 10}
+        return cfg
+
+    def test_cash_pooling_limits_buys(self):
+        dates = mk_dates(3)
+        market = {}
+        sig = {}
+        for i, conf in enumerate([0.99, 0.98, 0.97]):
+            st = mk_stock(src=f"00000{i}-股{i}", dates=dates,
+                          close=[10.0] * 3, open_=[10.0] * 3)
+            market[st.src_name] = st
+            sig[st.src_name] = ("B", conf)
+        # 资金池 2500、单笔 2000：当天只能买 1 笔（无持仓可淘汰）
+        res = run_engine(market, dates, dates, {dates[0]: sig},
+                         self._cfg(2500.0))
+        self.assertEqual(len(res.trades), 1)
+        self.assertEqual(res.trades[0].src_name, "000000-股0")
+
+    def test_weed_out_funds_new_buy(self):
+        dates = mk_dates(14)
+        a_close = [10.0, 10.0, 9.95, 9.9, 9.85, 9.8, 9.75, 9.7, 9.65, 9.6,
+                   9.5, 9.5, 9.5, 9.5]
+        a = mk_stock(src="000001-甲", dates=dates, close=a_close,
+                     open_=a_close)
+        b_close = [9.5] * 14
+        b = mk_stock(src="000002-乙", dates=dates, close=b_close,
+                     open_=b_close)
+        market = {a.src_name: a, b.src_name: b}
+        signals = {
+            dates[0]: {a.src_name: ("B", 0.95)},
+            # 持有第 4 天：不满足 weed_out.hold_days=10 -> 资金不足放弃
+            dates[4]: {b.src_name: ("B", 0.96)},
+            # 持有第 10 天：满足 -> 淘汰甲，次日开盘卖甲买乙
+            dates[10]: {b.src_name: ("B", 0.97)},
+        }
+        res = run_engine(market, dates, dates, signals, self._cfg(2500.0))
+        weed_sells = [f for f in res.fills
+                      if f.side == "S" and f.reason == REASON_WEED_OUT]
+        self.assertEqual(len(weed_sells), 1)
+        self.assertEqual(weed_sells[0].date, dates[11])
+        self.assertEqual(weed_sells[0].src_name, a.src_name)
+        buys_b = [f for f in res.fills
+                  if f.side == "B" and f.src_name == b.src_name]
+        self.assertEqual(len(buys_b), 1)
+        self.assertEqual(buys_b[0].date, dates[11])
+        self.assertEqual(len(res.trades), 2)
+        trade_a = next(t for t in res.trades if t.src_name == a.src_name)
+        self.assertEqual(trade_a.close_reason, REASON_WEED_OUT)
+
+
 class TestSummarize(unittest.TestCase):
     def test_summary_fields(self):
         dates = mk_dates(4)
@@ -556,6 +612,45 @@ class TestConfig(unittest.TestCase):
                        "share": {"path": "s", "item": ["日期", "收盘价"]}},
             "output": "out",
         }
+
+    def test_cash_pooling_and_weed_out_parse(self):
+        payload = self._base()
+        payload["buy"]["cash_pooling"] = 100000
+        payload["sell"]["weed_out"] = {"hold_days": 10}
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_paper_config(self._write(Path(td), payload),
+                                    check_paths=False)
+        self.assertEqual(cfg["buy"]["cash_pooling"], 100000.0)
+        self.assertEqual(cfg["sell"]["weed_out"], {"hold_days": 10})
+
+    def test_cash_pooling_default_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_paper_config(self._write(Path(td), self._base()),
+                                    check_paths=False)
+        self.assertIsNone(cfg["buy"]["cash_pooling"])
+        self.assertEqual(cfg["sell"]["weed_out"], {"hold_days": None})
+
+    def test_cash_pooling_invalid(self):
+        payload = self._base()
+        payload["buy"]["cash_pooling"] = 0
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write(Path(td), payload)
+            with self.assertRaises(ValueError):
+                load_paper_config(path, check_paths=False)
+
+    def test_weed_out_hold_days_invalid(self):
+        payload = self._base()
+        payload["sell"]["weed_out"] = {"hold_days": 0}
+        with tempfile.TemporaryDirectory() as td:
+            path = self._write(Path(td), payload)
+            with self.assertRaises(ValueError):
+                load_paper_config(path, check_paths=False)
+
+    def test_repo_config_cash_pooling(self):
+        cfg = load_paper_config(PROJECT_ROOT / "config" / "paper_trading.json",
+                                check_paths=False)
+        self.assertEqual(cfg["buy"]["cash_pooling"], 50000.0)
+        self.assertEqual(cfg["sell"]["weed_out"], {"hold_days": 10})
 
     def test_parse_ok(self):
         with tempfile.TemporaryDirectory() as td:

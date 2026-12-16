@@ -1,6 +1,7 @@
 {
   "buy": {
     "short_selling": false,
+    "cash_pooling": 50000,
     "budget": 2000,
     "AI": {
       "label": "B",
@@ -27,6 +28,9 @@
       "label": "T",
       "less_confidence": 0.8,
       "mount": 0.5
+    },
+    "weed_out": {
+      "hold_days": 10
     }
   },
   "record": {

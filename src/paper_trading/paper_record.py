@@ -31,6 +31,7 @@ from src.paper_trading.engine import (
     REASON_MAX_SL,
     REASON_MAX_TP,
     REASON_TIMEOUT,
+    REASON_WEED_OUT,
 )
 from src.preprocess.handle.indicators import sanitize_filename
 
@@ -73,6 +74,7 @@ SELL_REASONS = {
     REASON_MAX_DD,
     REASON_AI,
     REASON_EOD,
+    REASON_WEED_OUT,
     SELL_REASON_MANUAL,
 }
 

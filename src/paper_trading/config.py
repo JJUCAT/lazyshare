@@ -3,6 +3,7 @@
 
 字段说明见 paper_trading.md，数值以 config/paper_trading.json 为准：
 
+    buy.cash_pooling                      总资金池（元）；缺省 / null 表示资金无限，不做现金约束
     buy.budget                            单笔买入金额上限（元，按成交价取整手，至少 1 手）
     buy.AI.label / less_confidence / top   买入标签 / 最低置信度 / 全市场按置信度取前 top
     buy.prohibitions.max_price            信号日收盘价 >= max_price 的股票不买
@@ -13,6 +14,7 @@
                                           从持仓期间最高价回落每档卖出一半，最后一档清仓
     sell.AI.label / less_confidence       卖出标签 / 最低置信度
     sell.AI.mount                         卖出仓位占比（按该笔剩余股数，不足 1 手清仓）
+    sell.weed_out.hold_days               资金不足时允许淘汰的持仓最少交易日数；缺省关闭淘汰
     record.models / dataset               模型目录 / 切片目录（股票池 + 交易日历）
     record.preprocessed                   预处理目录（逐日连续特征，推理用）
     record.days                           交易区间长度（交易日）
@@ -145,10 +147,10 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     测试用临时目录时可置 False。
 
     返回 dict：
-        buy     : {short_selling, budget, label, less_confidence, top,
-                   max_price, avoid_st, avoid_new, new_days}
+        buy     : {short_selling, cash_pooling, budget, label, less_confidence,
+                   top, max_price, avoid_st, avoid_new, new_days}
         sell    : {timeout, max_take_profit, max_stop_loss, max_drawdown,
-                   label, less_confidence, mount}
+                   label, less_confidence, mount, weed_out}
         record  : {models, dataset, preprocessed, days, share_path, share_item,
                    paper_path, drill_path}
         output  : Path（记录输出根目录）
@@ -168,6 +170,16 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     if short_selling:
         raise NotImplementedError(
             "buy.short_selling=true（做空）尚未实现，目前只支持做多")
+
+    # 总资金池（元）：缺省 / null 时资金无限，不做现金约束（仍不挂 weed_out）
+    cash_raw = buy_raw.get("cash_pooling")
+    if cash_raw is None:
+        cash_pooling = None
+    else:
+        cash_pooling = _num(cash_raw, "buy.cash_pooling")
+        if cash_pooling <= 0:
+            raise ValueError(
+                f"paper_trading.buy.cash_pooling 必须 > 0，当前 {cash_pooling}")
 
     # 单笔买入金额上限（元）：缺省 None 时保持一手；按成交价向下取整手，至少 1 手
     budget_raw = buy_raw.get("budget")
@@ -232,6 +244,21 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
         raise ValueError(
             f"paper_trading.sell.AI.mount 必须在 (0, 1]，当前 {mount}")
 
+    # 资金不足淘汰规则：sell.weed_out.hold_days 缺省 / null 表示关闭淘汰
+    weed_raw = sell_raw.get("weed_out")
+    weed_hold_days = None
+    if weed_raw is not None:
+        if not isinstance(weed_raw, dict):
+            raise ValueError(
+                f"paper_trading.sell.weed_out 必须是对象，当前 {weed_raw!r}")
+        if weed_raw.get("hold_days") is not None:
+            weed_hold_days = _int(weed_raw.get("hold_days"),
+                                  "sell.weed_out.hold_days")
+            if weed_hold_days < 1:
+                raise ValueError(
+                    "paper_trading.sell.weed_out.hold_days 必须 >= 1，"
+                    f"当前 {weed_hold_days}")
+
     days = _int(record_raw.get("days"), "record.days", 90)
     if days < 1:
         raise ValueError(f"paper_trading.record.days 必须 >= 1，当前 {days}")
@@ -261,6 +288,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     return {
         "buy": {
             "short_selling": False,
+            "cash_pooling": cash_pooling,
             "budget": budget,
             "label": buy_label,
             "less_confidence": buy_conf,
@@ -278,6 +306,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
             "label": sell_label,
             "less_confidence": sell_conf,
             "mount": mount,
+            "weed_out": {"hold_days": weed_hold_days},
         },
         "record": {
             "models": models,
