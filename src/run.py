@@ -13,14 +13,15 @@
     5. predict   : 使用 prediction.sh 估计最新股票标签
     6. mail      : 把预测报告（pred-<date>/prediction.log）发邮件到目标邮箱
                    （config/mail.json）
-    7. cleanup   : 清理 test_output 旧预测目录（仅保留最近 KEEP_TEST_OUTPUT_DAYS 天）
+    7. drill     : 用最新 AI 全量预测执行演习模拟交易（record.drill_path）
+    8. cleanup   : 清理 test_output 旧预测目录（仅保留最近 KEEP_TEST_OUTPUT_DAYS 天）
 
 跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行：
     python3 scripts/screen_gap_up.py --top 10            # 仅生成报告，不发邮件
     python3 scripts/screen_gap_up.py --top 10 --mail     # 生成报告并发送邮件
 
 本脚本只做编排：通过 subprocess 调用现有入口，不重复实现内部逻辑。
-    - pull / update / preprocess / mail 使用系统 python3（可用 --python 指定）
+    - pull / update / preprocess / mail / drill 使用系统 python3（可用 --python 指定）
     - prediction 使用 scripts/prediction.sh，自动激活 tsai conda 环境
 
 用法：
@@ -55,9 +56,11 @@ DEFAULT_UPDATE_CONFIG = PROJECT_ROOT / "config" / "update.json"
 DEFAULT_PREPROCESS_CONFIG = PROJECT_ROOT / "config" / "preprocess.json"
 DEFAULT_PREDICT_CONFIG = PROJECT_ROOT / "config" / "classify_train.json"
 DEFAULT_MAIL_CONFIG = PROJECT_ROOT / "config" / "mail.json"
+DEFAULT_PAPER_CONFIG = PROJECT_ROOT / "config" / "paper_trading.json"
 
 # 固定执行顺序（retrain 为条件步骤，仅季度首月首个工作日实际执行）
-STEPS = ("pull", "update", "preprocess", "retrain", "predict", "mail", "cleanup")
+STEPS = ("pull", "update", "preprocess", "retrain", "predict", "mail",
+         "drill", "cleanup")
 
 # 失败不立即终止的步骤：pull 失败时 update 仍可能从 download 目录补齐数据，
 # 是否真的补齐由 preprocess 之后的数据新鲜度校验（check_preprocess_freshness）裁定
@@ -77,6 +80,7 @@ STEP_DESCRIPTION = {
                 f"（仅 {'/'.join(str(m) for m in QUARTER_MONTHS)} 月首个工作日）"),
     "predict": "估计最新股票标签（scripts/prediction.sh）",
     "mail": "发送预测报告邮件（scripts/mail.py，正文与 prediction.log 一致）",
+    "drill": "用 AI 全量预测执行演习模拟交易（scripts/drill_trading.py）",
     "cleanup": f"清理 test_output 旧预测目录（仅保留最近 {KEEP_TEST_OUTPUT_DAYS} 天）",
 }
 
@@ -250,6 +254,11 @@ def build_commands(python: str, args: argparse.Namespace) -> dict[str, list[str]
             python, str(SCRIPTS_DIR / "mail.py"),
             "--config", str(args.mail_config), *v,
         ],
+        "drill": [
+            python, str(SCRIPTS_DIR / "drill_trading.py"),
+            "--config", str(args.paper_config),
+            "--predict-config", str(args.predict_config), *v,
+        ],
     }
 
 
@@ -266,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
                         help=f"prediction 配置文件（默认: {DEFAULT_PREDICT_CONFIG}）")
     parser.add_argument("--mail-config", type=Path, default=DEFAULT_MAIL_CONFIG,
                         help=f"mail 配置文件（默认: {DEFAULT_MAIL_CONFIG}）")
+    parser.add_argument("--paper-config", type=Path, default=DEFAULT_PAPER_CONFIG,
+                        help=f"演习配置（默认: {DEFAULT_PAPER_CONFIG}）")
     parser.add_argument(
         "--steps", default=",".join(STEPS),
         help=f"逗号分隔要执行的步骤（默认全部）: {', '.join(STEPS)}")

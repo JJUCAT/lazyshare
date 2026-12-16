@@ -7,7 +7,8 @@
     infer.py         模型定位与逐日推理（口径与 src/train/verify.py 一致）
     engine.py        交易日循环 + 单笔交易账本 + 买卖撮合
     record.py        导出 *-paper-trading.csv
-    paper_record.py  实盘每笔交易记录 CSV（record.paper_path，按模型分文件）
+    paper_record.py  每笔交易记录 CSV（paper_path 测试 / drill_path 演习共用）
+    drill.py         weekday 演习：读 predictions.csv，严格 K+1 模拟交易
 
 规则见 paper_trading.md。
 """

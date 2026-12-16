@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""实盘每笔交易记录 CSV（config/paper_trading.json 的 record.paper_path）。
+"""每笔交易记录 CSV（record.paper_path 测试 / record.drill_path 演习共用）。
 
 记录模型（见 paper_trading.md「实盘交易记录」）：
     - 单文件汇总所有股票，文件名包含模型名：

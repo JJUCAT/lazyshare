@@ -9,7 +9,7 @@
        随机取 record.days 个连续交易日为交易区间，之前取 seq_len 个交易日为预热段；
     4. 逐股读取 record.preprocessed 的连续特征，对交易区间逐日推理（K 日收盘后）；
     5. 引擎按 K+1 开盘价撮合，导出 test_output/paper_trading_record/<模型名>-<起>-<止>/*.csv；
-    6. 同时按 record.paper_path 导出实盘每笔交易记录 CSV（文件名含模型名）。
+    6. 同时按 record.paper_path 导出测试每笔交易记录 CSV（文件名含模型名）。
 
 用法（推理需要 tsai conda 环境）：
     python3 scripts/paper_trading.py [--config config/paper_trading.json]
@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.info("已实现利润 %.2f，组合利润（含浮盈）%.2f",
                  stats["realized_profit"], stats["total_profit"])
     logging.info("记录目录: %s（%d 个文件）", out_dir, len(files))
-    logging.info("实盘交易记录: %s（%d 个文件）", record["paper_path"],
+    logging.info("测试交易记录: %s（%d 个文件）", record["paper_path"],
                  len(paper_files))
     return 0
 

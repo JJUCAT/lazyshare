@@ -17,7 +17,8 @@
     record.preprocessed                   预处理目录（逐日连续特征，推理用）
     record.days                           交易区间长度（交易日）
     record.share.path / share.item        原始行情目录（开高低价）/ 导出列
-    record.paper_path                     实盘每笔交易记录 CSV 目录（按模型名分文件）
+    record.paper_path                     测试（回测）每笔交易记录 CSV 目录
+    record.drill_path                     weekday 演习模拟交易目录（含记录 CSV + state JSON）
     output                                记录输出根目录
 
 已废弃字段：sell.window / sell.win_take_profit / sell.win_stop_loss（滑动窗口止盈止损
@@ -149,7 +150,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
         sell    : {timeout, max_take_profit, max_stop_loss, max_drawdown,
                    label, less_confidence, mount}
         record  : {models, dataset, preprocessed, days, share_path, share_item,
-                   paper_path}
+                   paper_path, drill_path}
         output  : Path（记录输出根目录）
     """
     config_path = Path(config_path)
@@ -240,9 +241,12 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
     preprocessed = _path(record_raw.get("preprocessed"), "record.preprocessed")
     share_path = _path(share_raw.get("path"), "record.share.path")
     share_item = [str(c) for c in (share_raw.get("item") or [])]
-    # 实盘每笔交易记录 CSV 目录：不存在时由记录模块按需创建
+    # 测试（回测）每笔交易记录目录：不存在时由记录模块按需创建
     paper_path = _path(record_raw.get("paper_path"), "record.paper_path",
                        PROJECT_ROOT / "paper_path")
+    # weekday 演习模拟交易目录：保存交易记录 CSV 与 pending/state JSON
+    drill_path = _path(record_raw.get("drill_path"), "record.drill_path",
+                       PROJECT_ROOT / "drill_path")
 
     output = _path(cfg.get("output"), "output", DEFAULT_OUTPUT)
 
@@ -283,6 +287,7 @@ def load_paper_config(config_path: Path = DEFAULT_CONFIG,
             "share_path": share_path,
             "share_item": share_item,
             "paper_path": paper_path,
+            "drill_path": drill_path,
         },
         "output": output,
     }

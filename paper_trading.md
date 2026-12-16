@@ -47,7 +47,8 @@
       "成交量"
     ]
   },
-  "paper_path": "~/ws/lazyshare/paper_path"      // 实盘每笔交易记录 CSV 目录
+  "paper_path": "~/data/ashare/paper_trading",   // 测试（回测）每笔交易记录 CSV 目录
+  "drill_path": "~/data/ashare/drill_trading"    // weekday 演习模拟交易目录（CSV + state JSON）
 },
 "output": "test_output/paper_trading_record"     // 记录输出根目录（相对项目根目录）
 }
@@ -133,11 +134,12 @@
 4.用 record.models 目录中最新模型，在 record.dataset 目录中随机截取 record.days 连续的数据测试。
 5.模拟盘在每个交易日收盘后用模型推理，次日以开盘价交易。
 
-# 实盘交易记录（record.paper_path）
+# 每笔交易记录 CSV（paper_path / drill_path）
 
-`record.paper_path` 目录下按模型名保存每笔交易记录，单文件汇总所有股票：
+`record.paper_path` 是模拟盘回测测试的保存路径；`record.drill_path` 是 weekday.sh
+发出邮件后用 AI 全量预测做演习的保存路径。两者共用下面的 CSV 结构与文件名规则：
 
-    <paper_path>/<模型名>-paper-trading-trades.csv
+    <paper_path 或 drill_path>/<模型名>-paper-trading-trades.csv
     超过 1000 笔买入后新建 <模型名>-paper-trading-trades-2.csv（同笔买入的后续卖出
     始终留在该笔买入所在的同一个文件）
 
@@ -171,3 +173,20 @@
 状态机字段 `remain_shares / high_price / hold_days` 为每行快照；每日收盘后只更新
 未清仓交易的最新一行（最高价取历史最大值，hold_days 按交易日历计，买入日为 1）。
 `max_drawdown` 的档位值合并写入 `sell_reason`（如 `max_drawdown:-10`）。
+
+# weekday 演习（record.drill_path）
+
+1. `src/prediction/predict.py` 除 `prediction.log`（T/B 前 10）外，额外输出
+   `pred-<date>/predictions.csv` 全量股票预测（`src_name / code / name / pred /
+   conf / date / model`），供演习读取。
+2. `weekday.sh` 在 `mail` 之后执行 `scripts/drill_trading.py`：
+   - 读取 `drill_path` 已有交易记录与 `<模型名>-drill-state.json`（`last_date` +
+     pending 买单 / 卖单），判断当前持仓与挂单；
+   - 严格沿用模拟盘 K+1 规则：K 日收盘出信号 / 判定，K+1 日开盘成交；最大止损 /
+     最大回落按 K 日收盘价当日成交，买入当天不触发；开盘涨停放弃买入，开盘跌停
+     卖出挂起逐日重试；买入按成交价与 `buy.budget` 取整手（至少 1 手）；
+   - 当日收盘后更新未清仓交易的 `high_price / hold_days / remain_shares` 快照；
+   - 交易记录写回 `<drill_path>/<模型名>-paper-trading-trades.csv`，pending 与
+     `last_date` 写回 `<drill_path>/<模型名>-drill-state.json`；
+   - 同一交易日重复运行按 `last_date` 幂等跳过；若上次处理日后有多个交易日，
+     按交易日历依次补跑。

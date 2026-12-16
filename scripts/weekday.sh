@@ -17,7 +17,7 @@
 #     test_output/weekday*.log
 #
 # 流程步骤（由 src/run.py 编排，默认全部执行）:
-#   pull → update → preprocess → retrain(季度) → predict → mail → cleanup
+#   pull → update → preprocess → retrain(季度) → predict → mail → drill → cleanup
 #
 # 说明：跳涨筛选（scripts/screen_gap_up.py）已从定时流程移除，需要时手动执行:
 #   python3 scripts/screen_gap_up.py --top 10          # 仅生成报告

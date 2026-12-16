@@ -48,6 +48,7 @@
         "成交量"
       ]
     },
-    "paper_path": "~/data/ashare/paper_trading"
+    "paper_path": "~/data/ashare/paper_trading",
+    "drill_path": "~/data/ashare/drill_trading"
   }
 }

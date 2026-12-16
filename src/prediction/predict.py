@@ -55,6 +55,9 @@ CODE_COL = "股票代码"
 NAME_COL = "股票名称"
 # 最新数据早于全局最新交易日 N 天以上，视为已退市 / 长期停牌，予以剔除
 STALE_DAYS = 30
+# 全量预测信号文件（供 weekday 的 drill 演习读取，prediction.log 只有 top10）
+PREDICTIONS_FILE = "predictions.csv"
+PREDICTION_COLUMNS = ["src_name", "code", "name", "pred", "conf", "date", "model"]
 
 
 def load_learner(model_path: Path):
@@ -77,6 +80,24 @@ def model_forward(learn, windows: np.ndarray, batch_tfms=None) -> np.ndarray:
     with torch.no_grad():
         logits = learn.model(x)
     return torch.softmax(logits, dim=-1).cpu().numpy()
+
+
+def save_predictions_csv(out_root: Path, rows: list[dict],
+                         model_name: str) -> Path:
+    """保存全量股票预测（含 src_name / 标签 / 置信度 / 交易日）供演习读取。"""
+    path = Path(out_root) / PREDICTIONS_FILE
+    data = [{
+        "src_name": str(r.get("stem", "")).strip(),
+        "code": str(r.get("code", "")).strip(),
+        "name": str(r.get("name", "")).strip(),
+        "pred": str(r.get("pred", "")).strip(),
+        "conf": round(float(r.get("conf", 0.0)), 6),
+        "date": str(r.get("date", "")).strip(),
+        "model": str(model_name).strip(),
+    } for r in rows]
+    pd.DataFrame(data, columns=PREDICTION_COLUMNS).to_csv(
+        path, index=False, encoding="utf-8-sig")
+    return path
 
 
 def find_model(models_dir: Path, label: str, arch: str) -> Path:
@@ -293,6 +314,9 @@ def main(argv: list[str] | None = None) -> int:
             "pred": classes[int(pi)], "conf": float(p[int(pi)]),
             "date": date, "stem": stem,
         })
+    signals_path = save_predictions_csv(out_root, rows, model_path.stem)
+    logging.info("全量预测信号已保存: %s（%d 只）", signals_path, len(rows))
+
     def _parse_date(s: str):
         try:
             return datetime.strptime(str(s).strip(), "%Y-%m-%d").date()
