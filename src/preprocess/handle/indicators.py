@@ -21,11 +21,16 @@
 
 注意：M5C / M60C 只用于 postprocess（对推理结果按收盘价与均线关系二次过滤），
 不作为切片特征，见 src/train/slice.py。
+
+均线等通用技术指标（MA / MACD / BOLL）的底层实现已拆至 src/indicators.py，
+本模块只保留预处理专用的归一化/波动/成交量指标及标签计算。
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+from src.indicators import moving_average
 
 # 计算窗口（含当日）
 CLOSE_WINDOW_SHORT = 5   # M5C：5 日收盘价均值（后处理过滤用）
@@ -307,13 +312,11 @@ def compute_indicators(df, code: str = "") -> dict:
     hlu = (close - high) / denom
     llu = (close - low) / denom
 
-    # 移动均值：窗口含当日，天数不足时为 NaN
-    m5c = close.rolling(window=CLOSE_WINDOW_SHORT,
-                        min_periods=CLOSE_WINDOW_SHORT).mean()
-    m21c = close.rolling(window=CLOSE_WINDOW, min_periods=CLOSE_WINDOW).mean()
-    m60c = close.rolling(window=CLOSE_WINDOW_LONG,
-                         min_periods=CLOSE_WINDOW_LONG).mean()
-    m21v = volume.rolling(window=VOLUME_WINDOW, min_periods=VOLUME_WINDOW).mean()
+    # 移动均值：窗口含当日，天数不足时为 NaN（统一复用 src.indicators）
+    m5c = moving_average(close, CLOSE_WINDOW_SHORT)
+    m21c = moving_average(close, CLOSE_WINDOW)
+    m60c = moving_average(close, CLOSE_WINDOW_LONG)
+    m21v = moving_average(volume, VOLUME_WINDOW)
 
     # 单日真实波动率：考虑隔夜跳空
     true_range = pd.concat(
