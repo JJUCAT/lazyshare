@@ -138,6 +138,7 @@ class TestResultToRecords(unittest.TestCase):
         self.assertEqual(first["sell_conf"], "0.9")
         self.assertEqual(first["remain_shares"], "300")
         self.assertEqual(first["high_price"], "11.5")
+        self.assertEqual(first["current_price"], "11")
         self.assertEqual(first["hold_days"], "2")
         self.assertEqual(first["profit"], "200")
 
@@ -169,7 +170,7 @@ class TestResultToRecords(unittest.TestCase):
         dates = mk_dates(2)
         src = "000001-测试"
         st = mk_stock(src=src, code="000001", name="测试", dates=dates,
-                      close=[10.0, 10.0], high=[10.5, 10.5])
+                      close=[10.0, 10.8], high=[10.5, 10.5])
         result = BacktestResult(trade_dates=list(dates))
         result.trades.append(
             Trade(1, src, "000001", "测试", dates[0], 10.0, 100, 100))
@@ -184,7 +185,9 @@ class TestResultToRecords(unittest.TestCase):
         self.assertEqual(row["remain_shares"], "100")
         self.assertEqual(row["high_price"], "10.5")
         self.assertEqual(row["hold_days"], "1")
-        self.assertEqual(row["profit"], "")
+        # 未卖出：current_price 取区间末收盘价，profit 记浮盈 (10.8-10)*100
+        self.assertEqual(row["current_price"], "10.8")
+        self.assertEqual(row["profit"], "80")
 
     def test_save_records_one_file_named_by_model(self):
         result, market, _ = self._result()
@@ -252,6 +255,26 @@ class TestTradeIdAutofill(unittest.TestCase):
             loaded = load_records(td, "模型B")
             self.assertEqual(loaded.loc[0, "trade_id"], "T000001")
             self.assertEqual(loaded.loc[0, "code"], "688001.SH")
+
+    def test_load_backfills_current_price_for_sold_rows(self):
+        dates = mk_dates(2)
+        with tempfile.TemporaryDirectory() as td:
+            frame = pd.DataFrame([{
+                "trade_id": "T000001", "code": "688001", "share_name": "科创",
+                "buy_date": dates[0], "buy_price": "10", "buy_shares": "500",
+                "buy_reason": "ai", "buy_conf": "0.9",
+                "sell_seq": "1", "sell_date": dates[1], "sell_price": "11",
+                "sell_shares": "200", "sell_reason": "ai", "sell_conf": "0.8",
+                "remain_shares": "300", "high_price": "11.5", "hold_days": "2",
+                "profit": "200",
+            }])
+            path = Path(td) / "模型C-paper-trading-trades.csv"
+            frame.to_csv(path, index=False, encoding="utf-8-sig")
+            ledger = PaperLedger(td, "模型C")
+            row = ledger.to_frame().to_dict("records")[0]
+            # 旧记录无 current_price：卖出行回填为卖出成交价
+            self.assertEqual(row["current_price"], "11")
+            self.assertEqual(row["profit"], "200")
 
 
 class TestPaperLedger(unittest.TestCase):
@@ -327,6 +350,24 @@ class TestPaperLedger(unittest.TestCase):
             self.assertEqual(df2["trade_id"].tolist(), [t3])
             self.assertNotIn(t1, df2["trade_id"].tolist())
 
+    def test_add_buy_float_profit_and_sell_current_price(self):
+        dates = mk_dates(3)
+        with tempfile.TemporaryDirectory() as td:
+            ledger = PaperLedger(td, "模型F")
+            tid = ledger.add_buy("000001", "平安", dates[0], 10, 200,
+                                current_price=10.5)
+            row = ledger.to_frame().to_dict("records")[0]
+            self.assertEqual(row["current_price"], "10.5")
+            self.assertEqual(row["profit"], "100")
+            ledger.add_sell(tid, dates[1], 11, 100, "ai",
+                            sell_conf=0.9, high_price=11.5, hold_days=2)
+            row = ledger.to_frame().to_dict("records")[0]
+            # 卖出行的 current_price 填卖出成交价，profit 为已实现盈亏
+            self.assertEqual(row["current_price"], "11")
+            self.assertEqual(row["profit"], "100")
+            self.assertEqual(row["remain_shares"], "100")
+            self.assertEqual(ledger.validate(), [])
+
     def test_update_snapshots_per_row_and_open_only(self):
         dates = ["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"]
         with tempfile.TemporaryDirectory() as td:
@@ -341,7 +382,8 @@ class TestPaperLedger(unittest.TestCase):
                             high_price=23.0, hold_days=3)
             updated = ledger.update_snapshots(
                 dates[3],
-                {"000001": 11.5, "000002.SZ": {"high": 24.0}},
+                {"000001": {"high": 11.5, "close": 12.0},
+                 "000002.SZ": {"high": 24.0, "close": 19.0}},
                 calendar=dates)
             self.assertEqual(updated, 2)
 
@@ -353,7 +395,9 @@ class TestPaperLedger(unittest.TestCase):
             self.assertEqual(by_tid[t1][0]["high_price"], "11.5")
             self.assertEqual(by_tid[t1][0]["hold_days"], "4")
             self.assertEqual(by_tid[t1][0]["remain_shares"], "200")
-            self.assertEqual(by_tid[t1][0]["profit"], "")
+            # 未卖出行：current_price 取收盘价，profit 记浮盈 (12-10)*200
+            self.assertEqual(by_tid[t1][0]["current_price"], "12")
+            self.assertEqual(by_tid[t1][0]["profit"], "400")
 
             self.assertEqual(len(by_tid[t2]), 2)
             first, second = by_tid[t2]
@@ -362,10 +406,12 @@ class TestPaperLedger(unittest.TestCase):
             self.assertEqual(first["hold_days"], "2")
             self.assertEqual(first["remain_shares"], "150")
             self.assertEqual(first["profit"], "100")
-            # 最新一行（第二笔卖出后仍持仓）更新high / hold_days，remain 不变
+            # 最新一行（第二笔卖出后仍持仓）更新high / hold_days，remain 不变；
+            # 卖出行只刷新 current_price，profit 仍是已实现盈亏
             self.assertEqual(second["high_price"], "24")
             self.assertEqual(second["hold_days"], "4")
             self.assertEqual(second["remain_shares"], "120")
+            self.assertEqual(second["current_price"], "19")
             self.assertEqual(second["profit"], "30")
 
 

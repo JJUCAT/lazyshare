@@ -50,6 +50,7 @@ from src.paper_trading.paper_record import (
     BUY_REASON_AI,
     INHERIT,
     PaperLedger,
+    _apply_float_profit,
     _fmt_num,
     _to_float,
     _to_int,
@@ -319,13 +320,18 @@ def _hold_days(st, buy_date: str, end_date: str,
     return None
 
 
-def _update_snapshot(row: dict, high=None, hold_days=None) -> None:
+def _update_snapshot(row: dict, high=None, hold_days=None,
+                     current_price=None) -> None:
+    """刷新一行快照：最高价 / 持仓天数 / 当前价（current_price 同时重算浮盈）。"""
     if _finite(high):
         previous = _to_float(row.get("high_price"))
         new_high = max(previous, high) if previous is not None else high
         row["high_price"] = _fmt_num(new_high)
     if hold_days is not None:
         row["hold_days"] = str(int(hold_days))
+    if _finite(current_price) and current_price > 0:
+        row["current_price"] = _fmt_num(current_price)
+        _apply_float_profit(row)
 
 
 def _cash_balance(ledger: PaperLedger, cash_pooling) -> float | None:
@@ -446,6 +452,92 @@ def _is_new_stock(st, date: str, market_earliest: str,
 # ----------------------------------------------------------------------
 # 演习主流程
 # ----------------------------------------------------------------------
+def latest_record_model_name(drill_root) -> str:
+    """从 drill_path 已有记录文件名推断模型名（多份时取最近修改的一份）。"""
+    directory = Path(drill_root).expanduser()
+    if not directory.is_dir():
+        return ""
+    suffix = "-paper-trading-trades"
+    best_name, best_mtime = "", -1.0
+    for path in directory.glob(f"*{suffix}*.csv"):
+        name = path.stem.split(suffix)[0]
+        if not name:
+            continue
+        mtime = path.stat().st_mtime
+        if mtime > best_mtime:
+            best_name, best_mtime = name, mtime
+    return best_name
+
+
+def refresh_snapshots(cfg: dict, calendar: list[str] | None = None,
+                      model_name: str | None = None,
+                      drill_dir=None, as_of: str | None = None) -> dict:
+    """只刷新未清仓交易的快照（high_price / current_price / hold_days / 浮盈）。
+
+    不下单、不推进 state、不写 pending，用于「已处理完当日交易」后补刷 current_price
+    与浮盈（同交易日重复执行 run_drill 会幂等跳过，此时用它刷新记录）。
+    日期默认取 state.last_date（或 --as-of），按该日收盘价刷新。
+    """
+    record = cfg.get("record") or {}
+    if drill_dir is not None:
+        drill_root = Path(drill_dir)
+    elif record.get("drill_path") is not None:
+        drill_root = Path(record["drill_path"])
+    else:
+        drill_root = Path("drill_path")
+    drill_root = drill_root.expanduser()
+    if not model_name:
+        model_name = latest_record_model_name(drill_root)
+    if not model_name:
+        logging.warning("[drill] %s 下没有交易记录文件，无法刷新快照", drill_root)
+        return {"updated": 0, "open": 0, "date": "", "model": ""}
+    ledger = PaperLedger(drill_root, model_name)
+    state = _load_state(drill_state_path(drill_root, model_name))
+    calendar_sorted = sorted({d for d in (_norm_date(v) for v in (calendar or []))
+                              if d})
+    calendar_pos = {d: i for i, d in enumerate(calendar_sorted)}
+    date = (_norm_date(as_of) or state["last_date"]
+            or (calendar_sorted[-1] if calendar_sorted else ""))
+    if not date:
+        logging.warning("[drill] 未指定日期且无交易日历，跳过快照刷新")
+        return {"updated": 0, "open": 0, "date": "", "model": model_name}
+
+    levels = [float(v) for v in (cfg.get("sell") or {}).get("max_drawdown") or []]
+    code_to_src = _code_to_src_map(record.get("preprocessed", ""))
+    needed: set[str] = set()
+    for _tid, rows in _ledger_groups(ledger).items():
+        buy_row = next((r for r in rows if r["buy_date"] != INHERIT), None)
+        if buy_row is None or _trade_remaining(rows) <= 0:
+            continue
+        src = code_to_src.get(code_key(buy_row["code"]), "")
+        if src:
+            needed.add(src)
+    market = _load_drill_market(needed, record)
+    trades = _collect_open_trades(ledger, levels, code_to_src, market)
+    updated = 0
+    for trade in trades:
+        st = market.get(trade["src_name"])
+        if st is None or not st.has(date):
+            continue
+        row = trade["last_row"]
+        row["remain_shares"] = str(int(trade["remaining"]))
+        high = _max_high_between(st, trade["buy_date"], date)
+        hold = _hold_days(st, trade["buy_date"], date, calendar_pos)
+        _update_snapshot(row, high, hold, st.value(st.close, date))
+        updated += 1
+        logging.info(
+            "[drill] 刷新快照 %s %s：current_price=%s，remain=%s，hold=%s，profit=%s",
+            trade["trade_id"], trade["share_name"], row.get("current_price", ""),
+            row.get("remain_shares", ""), row.get("hold_days", ""),
+            row.get("profit", ""))
+    if updated:
+        ledger.save()
+    logging.info("[drill] 快照刷新完成 %s：%d/%d 笔未清仓（日期 %s，模型 %s）",
+                 drill_root, updated, len(trades), date, model_name)
+    return {"updated": updated, "open": len(trades), "date": date,
+            "model": model_name}
+
+
 def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
               calendar: list[str] | None = None,
               model_name: str | None = None,
@@ -662,7 +754,8 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
             conf = _to_float(order.get("conf"))
             tid = ledger.add_buy(
                 st.code, name, date, price, shares,
-                buy_reason=BUY_REASON_AI, buy_conf=conf, hold_days=1)
+                buy_reason=BUY_REASON_AI, buy_conf=conf,
+                current_price=price, hold_days=1)
             stats["buys"] += 1
             logging.info("[drill] 买入 %s %s %.3f x %d 股（%s）",
                          date, src, price, shares, tid)
@@ -676,7 +769,8 @@ def run_drill(cfg: dict, predictions_by_date: dict[str, pd.DataFrame],
                 continue
             high = _max_high_between(st, trade["buy_date"], date)
             hold = _hold_days(st, trade["buy_date"], date, calendar_pos)
-            _update_snapshot(trade["last_row"], high, hold)
+            close = st.value(st.close, date)
+            _update_snapshot(trade["last_row"], high, hold, close)
             if _finite(high):
                 trade["high_price"] = (max(trade["high_price"], high)
                                        if trade["high_price"] is not None

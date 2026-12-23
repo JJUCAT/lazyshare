@@ -10,11 +10,13 @@
        严格按 K+1 开盘规则推进上次处理日之后的所有交易日；
     4. 交易记录写回 <drill_path>/<模型名>-paper-trading-trades.csv，
        pending/state 写回 <drill_path>/<模型名>-drill-state.json。
+    5. 同一信号交易日重复执行会幂等跳过；此时可用 --refresh 只刷新未清仓持仓的
+       快照（current_price / 浮盈 / high_price / hold_days），不下单、不改 state。
 
 用法：
     python3 scripts/drill_trading.py [--config config/paper_trading.json]
         [--predict-config config/classify_train.json]
-        [--predictions-root test_output] [--date YYYY-MM-DD] [-v]
+        [--predictions-root test_output] [--date YYYY-MM-DD] [--refresh] [-v]
 """
 from __future__ import annotations
 
@@ -34,6 +36,7 @@ from src.paper_trading.config import (  # noqa: E402
 from src.paper_trading.drill import (  # noqa: E402
     load_predictions_by_date,
     load_weather_calendar,
+    refresh_snapshots,
     run_drill,
 )
 
@@ -55,6 +58,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="截止信号交易日 YYYY-MM-DD（默认取最新预测日）")
     parser.add_argument("--model-name", type=str, default=None,
                         help="覆盖 drill 记录文件名中的模型名（默认取 predictions.csv）")
+    parser.add_argument("--refresh", action="store_true",
+                        help="只刷新未清仓持仓快照（current_price / 浮盈 / high_price / "
+                             "hold_days），不下单、不推进 state；同交易日重跑 drill 时用")
     parser.add_argument("-v", "--verbose", action="store_true", help="调试日志")
     args = parser.parse_args(argv)
 
@@ -65,12 +71,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cfg = load_paper_config(args.config)
+    calendar = load_weather_calendar(args.predict_config)
+    if args.refresh:
+        refresh_snapshots(cfg, calendar,
+                          model_name=args.model_name, as_of=args.date)
+        return 0
     predictions = load_predictions_by_date(args.predictions_root,
                                            end_date=args.date)
     if not predictions:
         logging.warning("[drill] 未找到 predictions.csv（先运行预测步骤）")
         return 0
-    calendar = load_weather_calendar(args.predict_config)
     stats = run_drill(cfg, predictions, calendar,
                       model_name=args.model_name, as_of=args.date)
     if stats.get("skipped"):

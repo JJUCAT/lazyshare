@@ -193,11 +193,13 @@
 | sell_conf | 卖出信号置信度（非 AI 卖出留空） |
 | remain_shares | 本次成交后的剩余股数（首行初始等于 buy_shares，清仓后为 0） |
 | high_price | 买入日至该行卖出日的最高价 H（每行快照，脚本每日刷新未清仓交易的最新一行） |
+| current_price | 最新价格标记：未清仓交易的最新一行每日收盘刷新为当日收盘价，卖出行填卖出成交价 |
 | hold_days | 持仓交易日数（买入日为 1，每行快照） |
-| profit | 单次卖出已实现盈亏 = (sell_price - buy_price) * sell_shares（元，不含手续费） |
+| profit | 卖出行 = 单次卖出已实现盈亏 (sell_price - buy_price) * sell_shares；尚未卖出的行按 current_price 记浮盈 (current_price - buy_price) * remain_shares（元，不含手续费） |
 
-状态机字段 `remain_shares / high_price / hold_days` 为每行快照；每日收盘后只更新
-未清仓交易的最新一行（最高价取历史最大值，hold_days 按交易日历计，买入日为 1）。
+状态机字段 `remain_shares / high_price / current_price / hold_days` 为每行快照；
+每日收盘后只更新未清仓交易的最新一行（最高价取历史最大值，current_price 取当日收盘价
+并据此重算未卖出行的浮盈，hold_days 按交易日历计，买入日为 1）。
 `max_drawdown` 的档位值合并写入 `sell_reason`（如 `max_drawdown:-10`）。
 
 # weekday 演习（record.drill_path）
@@ -214,8 +216,12 @@
    - 配置 `buy.cash_pooling` 后按现金约束 + `sell.weed_out.hold_days` 淘汰：
      K 日收盘估算可用现金（现金余额 + 在途卖单预估回款），不足时淘汰亏损最大且
      持有达标的持仓并挂 K+1 开盘卖出，仍不足则该笔买入放弃（隔日不买入）；
-   - 当日收盘后更新未清仓交易的 `high_price / hold_days / remain_shares` 快照；
+   - 当日收盘后更新未清仓交易的 `remain_shares / high_price / current_price /
+     hold_days` 快照，未卖出的行按 `current_price` 把浮盈写进 `profit`；
    - 交易记录写回 `<drill_path>/<模型名>-paper-trading-trades.csv`，pending 与
      `last_date` 写回 `<drill_path>/<模型名>-drill-state.json`；
    - 同一交易日重复运行按 `last_date` 幂等跳过；若上次处理日后有多个交易日，
-     按交易日历依次补跑。
+     按交易日历依次补跑；
+   - 当日交易已处理完后要再刷一次持仓快照（`current_price` / 浮盈 / `high_price` /
+     `hold_days`），用 `scripts/drill_trading.py --refresh`：只刷新未清仓交易的最新一行
+     并写回 CSV，不下单、不推进 state。

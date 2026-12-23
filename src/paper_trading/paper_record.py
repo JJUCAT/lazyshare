@@ -9,8 +9,11 @@
     - 一行 = 一次卖出事件；一笔买入分 N 次卖出就写 N 行（未卖出时保留 1 行买入行）；
       首行携带买入字段，后续卖出行 buy_date / buy_price / buy_shares / buy_reason /
       buy_conf 写 "-"，表示沿用同 trade_id 的买入行；code / share_name 每行都重复；
-    - 状态字段（remain_shares / high_price / hold_days）是每行快照，按行事件日期记录；
-      profit 是单次卖出已实现盈亏 = (sell_price - buy_price) * sell_shares；
+    - 状态字段（remain_shares / high_price / current_price / hold_days）是每行快照，
+      按行事件日期记录；current_price 是最近一次价格标记（未卖出行每日收盘刷新为
+      当日收盘价，卖出行填卖出成交价）；
+      profit 卖出行是单次卖出已实现盈亏 = (sell_price - buy_price) * sell_shares，
+      尚未卖出的行按 current_price 记浮盈 = (current_price - buy_price) * remain_shares；
     - sell_reason 中的最大回落附带档位值，如 ``max_drawdown:-10``；
     - trade_id 为空的手动买入记录在加载 / 保存时自动补全，已有 id 保持不变。
 """
@@ -53,6 +56,7 @@ PAPER_COLUMNS = (
     "sell_conf",
     "remain_shares",
     "high_price",
+    "current_price",
     "hold_days",
     "profit",
 )
@@ -349,6 +353,9 @@ def normalize_records(df: pd.DataFrame) -> pd.DataFrame:
                 row[col] = _normalize_date(row[col])
         if row["buy_reason"] and row["buy_reason"] != INHERIT:
             row["buy_reason"] = normalize_buy_reason(row["buy_reason"])
+        # 旧记录缺少 current_price：卖出行回填为卖出成交价
+        if row["sell_date"] and not row["current_price"]:
+            row["current_price"] = row["sell_price"]
     return _records_frame(rows)
 
 
@@ -432,7 +439,8 @@ def validate_records(df: pd.DataFrame) -> list[str]:
         elif has_sell_value:
             errors.append(f"第 {line_no} 行有卖出字段但 sell_date 为空")
 
-        for col in ("remain_shares", "high_price", "hold_days", "profit"):
+        for col in ("remain_shares", "high_price", "current_price",
+                    "hold_days", "profit"):
             value = row[col]
             if not value or value == INHERIT:
                 continue
@@ -476,6 +484,40 @@ def _high_between(st, start_date: str, end_date: str) -> float | None:
     return max(values) if values else None
 
 
+def _close_on_or_before(st, date: str) -> float | None:
+    """date（含）之前最近一个交易日的收盘价；缺数据返回 None。"""
+    if st is None:
+        return None
+    end = st.pos.get(date)
+    if end is None:
+        earlier = [i for i, d in enumerate(st.dates) if d <= date]
+        if not earlier:
+            return None
+        end = earlier[-1]
+    for i in range(end, -1, -1):
+        value = st.close[i]
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            return float(value)
+    return None
+
+
+def _apply_float_profit(row: dict) -> None:
+    """尚未卖出的行（sell_date 为空）按 current_price 记浮盈。
+
+    卖出行（含部分卖出后仍持仓的行）保持已实现的单次卖出盈亏。
+    """
+    if _text(row.get("sell_date")):
+        return
+    buy_price = _to_float(row.get("buy_price"))
+    current_price = _to_float(row.get("current_price"))
+    remain = _to_int(row.get("remain_shares"))
+    if buy_price is None or current_price is None:
+        return
+    if remain is None or remain <= 0:
+        return
+    row["profit"] = _fmt_num((current_price - buy_price) * remain)
+
+
 def _hold_days(date_pos: dict[str, int], buy_date: str,
                end_date: str) -> int | None:
     if buy_date not in date_pos or end_date not in date_pos:
@@ -496,6 +538,8 @@ def result_to_records(result, market: dict | None = None) -> list[dict]:
             sell_fills.setdefault(fill.trade_id, []).append(fill)
 
     rows: list[dict] = []
+    last_date = (result.trade_dates[-1] if result.trade_dates
+                 else None)
     for index, trade in enumerate(result.trades, start=1):
         try:
             tid = f"T{int(trade.trade_id):06d}"
@@ -508,7 +552,9 @@ def result_to_records(result, market: dict | None = None) -> list[dict]:
         sells = sell_fills.get(trade.trade_id, [])
         if not sells:
             high = _high_between(st, trade.buy_date, trade.buy_date)
-            rows.append({
+            current_price = _close_on_or_before(
+                st, last_date or trade.buy_date)
+            row = {
                 "trade_id": tid,
                 "code": code,
                 "share_name": trade.name,
@@ -525,9 +571,12 @@ def result_to_records(result, market: dict | None = None) -> list[dict]:
                 "sell_conf": "",
                 "remain_shares": str(int(trade.shares)),
                 "high_price": _fmt_num(high),
+                "current_price": _fmt_num(current_price),
                 "hold_days": "1" if trade.buy_date in date_pos else "",
                 "profit": "",
-            })
+            }
+            _apply_float_profit(row)
+            rows.append(row)
             continue
 
         remaining = int(trade.shares)
@@ -554,6 +603,7 @@ def result_to_records(result, market: dict | None = None) -> list[dict]:
                 "sell_conf": _fmt_num(getattr(fill, "conf", None)),
                 "remain_shares": str(remaining),
                 "high_price": _fmt_num(high),
+                "current_price": _fmt_num(fill.price),
                 "hold_days": str(hold) if hold is not None else "",
                 "profit": _fmt_num((fill.price - trade.buy_price) * fill.shares),
             })
@@ -717,8 +767,11 @@ class PaperLedger:
     # ------------------------------------------------------------------
     def add_buy(self, code, share_name, buy_date, buy_price, buy_shares,
                 buy_reason: str = BUY_REASON_AI, buy_conf=None,
-                high_price=None, hold_days=1) -> str:
-        """新增一笔买入，返回自动生成的 trade_id。"""
+                high_price=None, current_price=None, hold_days=1) -> str:
+        """新增一笔买入，返回自动生成的 trade_id。
+
+        current_price 为该行最新价格标记；给了就按它记浮盈（尚无卖出）。
+        """
         code_text = normalize_code(code)
         if not _CODE_RE.match(code_text):
             raise ValueError(f"code 格式应为 688001.SH: {code!r}")
@@ -755,8 +808,10 @@ class PaperLedger:
             "buy_conf": _fmt_num(buy_conf),
             "remain_shares": str(shares),
             "high_price": _fmt_num(high_price),
+            "current_price": _fmt_num(current_price),
             "hold_days": str(int(hold_days)) if hold_days is not None else "",
         })
+        _apply_float_profit(row)
         self.parts.setdefault(part, []).append(row)
         self.assigned_ids += 1
         return tid
@@ -832,6 +887,7 @@ class PaperLedger:
             "sell_conf": _fmt_num(sell_conf),
             "remain_shares": str(remaining_after),
             "high_price": _fmt_num(new_high),
+            "current_price": _fmt_num(price),
             "hold_days": hold_text,
             "profit": _fmt_num(profit),
         }
@@ -862,22 +918,30 @@ class PaperLedger:
     # ------------------------------------------------------------------
     def update_snapshots(self, date: str, quotes: dict,
                          calendar: list[str] | None = None) -> int:
-        """每日更新未清仓交易的快照字段（最新一行的 high_price / hold_days）。
+        """每日更新未清仓交易的快照字段（最新一行的 high/current_price/hold_days）。
 
-        quotes: {code 或 688001.SH: high_price 或 {"high": high_price}}
+        quotes: {code 或 688001.SH: high_price 或
+                 {"high": 最高价, "close": 收盘价（或 "收盘价" / "current_price"）}}
+            标量只更新 high_price；dict 里给了收盘价时同时刷新 current_price，
+            未卖出的行（sell_date 为空）据此重算浮盈 profit。
         calendar: 交易日历（升序），用于计算 hold_days（买入日记为第 1 天）。
         返回更新的交易笔数。
         """
         date_text = _normalize_date(date)
         quote_map: dict[str, float] = {}
+        close_map: dict[str, float] = {}
         for key, value in (quotes or {}).items():
-            high = None
             if isinstance(value, dict):
                 high = _to_float(value.get("high", value.get("最高价")))
+                close = _to_float(value.get("close",
+                                            value.get("收盘价",
+                                                      value.get("current_price"))))
             else:
-                high = _to_float(value)
+                high, close = _to_float(value), None
             if high is not None:
                 quote_map[code_key(key)] = high
+            if close is not None:
+                close_map[code_key(key)] = close
         calendar_pos = ({_normalize_date(d): i for i, d in enumerate(calendar)}
                         if calendar else None)
 
@@ -912,6 +976,9 @@ class PaperLedger:
                     high = quote_map[key]
                     new_high = max(previous, high) if previous is not None else high
                     last["high_price"] = _fmt_num(new_high)
+                if key in close_map:
+                    last["current_price"] = _fmt_num(close_map[key])
+                    _apply_float_profit(last)
                 if calendar_pos and date_text in calendar_pos:
                     buy_date = buy_row["buy_date"]
                     if buy_date in calendar_pos:

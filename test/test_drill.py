@@ -18,6 +18,7 @@ from src.paper_trading.drill import (
     PREDICTION_COLUMNS,
     drill_state_path,
     load_predictions_by_date,
+    refresh_snapshots,
     run_drill,
 )
 from src.paper_trading.paper_record import (
@@ -147,6 +148,9 @@ class TestDrillK1(unittest.TestCase):
             self.assertEqual(row["high_price"], "10.5")
             self.assertEqual(row["hold_days"], "1")
             self.assertEqual(row["sell_date"], "")
+            # 未卖出：current_price 取当日收盘价 10.2，profit 记浮盈 (10.2-10)*200
+            self.assertEqual(row["current_price"], "10.2")
+            self.assertEqual(row["profit"], "40")
 
             # D3 更新快照：最高 12、持仓 2 天，未触发
             r3 = run_drill(cfg, {DATES[2]: mk_pred(DATES[2], [
@@ -156,6 +160,9 @@ class TestDrillK1(unittest.TestCase):
             row = PaperLedger(drill, "模型D").to_frame().to_dict("records")[0]
             self.assertEqual(row["high_price"], "12")
             self.assertEqual(row["hold_days"], "2")
+            # 浮盈随每日收盘价刷新：(11.5-10)*200
+            self.assertEqual(row["current_price"], "11.5")
+            self.assertEqual(row["profit"], "300")
 
             # D4 收盘 9.5：相对最高 12 回落 -25%，触发最后一档 -20 当日清仓
             r4 = run_drill(cfg, {DATES[3]: mk_pred(DATES[3], [
@@ -235,6 +242,8 @@ class TestDrillPendingSell(unittest.TestCase):
             # 高点包含成交日最高价 13.2
             self.assertEqual(row["high_price"], "13.2")
             self.assertEqual(row["hold_days"], "3")
+            # 卖出行 current_price 填卖出成交价
+            self.assertEqual(row["current_price"], "12.8")
             # budget 2000 / (10*100)=2 手 = 200 股 -> (12.8-10)*200
             self.assertEqual(row["profit"], "560")
 
@@ -438,6 +447,59 @@ class TestPredictionFileLoading(unittest.TestCase):
             self.assertEqual(float(row["conf"]), 0.95)
             self.assertEqual(drill_state_path(tmp, "模型D").name,
                              "模型D-drill-state.json")
+
+
+class TestDrillRefreshSnapshots(unittest.TestCase):
+    def test_refresh_only_updates_open_trade_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            write_stock(
+                tmp, "000001-测试", "000001", "测试", DATES,
+                open_=[10.0, 10.0, 11.0, 10.5],
+                high=[10.1, 10.5, 12.0, 11.0],
+                low=[9.9, 9.8, 11.0, 9.4],
+                close=[10.0, 10.2, 11.5, 9.5])
+            cfg = mk_cfg(tmp)
+            drill = tmp / "drill"
+            # 模拟当日交易已跑完、记录里还没有 current_price 的旧行
+            ledger = PaperLedger(drill, "模型D")
+            ledger.add_buy("000001", "测试", DATES[1], 10.0, 200, buy_conf=0.95)
+            ledger.save()
+
+            stats = refresh_snapshots(cfg, DATES, model_name="模型D",
+                                      as_of=DATES[2])
+            self.assertEqual(stats["updated"], 1)
+            self.assertEqual(stats["open"], 1)
+            row = PaperLedger(drill, "模型D").to_frame().to_dict("records")[0]
+            self.assertEqual(row["high_price"], "12")
+            self.assertEqual(row["current_price"], "11.5")
+            self.assertEqual(row["hold_days"], "2")
+            self.assertEqual(row["remain_shares"], "200")
+            # 浮盈：(11.5-10)*200
+            self.assertEqual(row["profit"], "300")
+            self.assertEqual(row["sell_date"], "")
+            # 不推进 state、不产生 pending
+            self.assertFalse(drill_state_path(drill, "模型D").exists())
+
+    def test_refresh_infers_model_name_from_record_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            write_stock(
+                tmp, "000001-测试", "000001", "测试", DATES,
+                open_=[10.0, 10.0, 10.0, 10.0],
+                high=[10.0, 10.0, 10.0, 10.0],
+                low=[10.0, 10.0, 10.0, 10.0],
+                close=[10.0, 10.0, 10.6, 10.0])
+            cfg = mk_cfg(tmp)
+            drill = tmp / "drill"
+            ledger = PaperLedger(drill, "模型R")
+            ledger.add_buy("000001", "测试", DATES[0], 10.0, 100)
+            ledger.save()
+            stats = refresh_snapshots(cfg, DATES, as_of=DATES[2])
+            self.assertEqual(stats["model"], "模型R")
+            row = PaperLedger(drill, "模型R").to_frame().to_dict("records")[0]
+            self.assertEqual(row["current_price"], "10.6")
+            self.assertEqual(row["profit"], "60")
 
 
 class TestDrillConfig(unittest.TestCase):
